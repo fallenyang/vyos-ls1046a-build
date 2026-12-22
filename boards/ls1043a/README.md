@@ -16,7 +16,7 @@ See [`docs/CAMBIUM-NSE3000.md`](../../docs/CAMBIUM-NSE3000.md) for the complete 
 | `boot/boot.cmd` | Persistent U-Boot script for `mmc 0:2` importing `boot/vyos.env` with fallback to `mmc 0:1` |
 | `boot/fw_env.config` | `fw_printenv`/`fw_setenv` config targeting raw eMMC `/dev/mmcblk0 0x500000 0x2000` |
 | `scripts/vyos-boot-confirm-ls1043a` | Clears U-Boot A/B `upgrade_available=0` / `bootcount=0` after healthy boot |
-| `vyos-1x/vyos-1x-ls1043a-nse3000-port-order.patch` | Extends `ifname_store.py` for NSE 3000 front-panel port order |
+| `patches/vyos-1x-ls1043a-nse3000-port-order.patch` | Extends `ifname_store.py` for NSE 3000 front-panel port order |
 
 ## Building the DTB and `boot.scr`
 

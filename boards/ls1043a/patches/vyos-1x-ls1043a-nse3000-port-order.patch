@@ -1,0 +1,66 @@
+From: Cambium NSE 3000 Porting Effort
+Subject: [PATCH] ifname_store: add Cambium NSE 3000 (LS1043A) FMan port order
+
+Extend board_port_index() to map the 6 FMan v3L mEMAC device-tree nodes on
+the Cambium NSE 3000 (cambium,nse3000) to the stock front-panel naming from
+/etc/init.d/S21rename_eth:
+
+  eth0 -> ethernet@e4000 (WAN1, RGMII-ID, mdio@fc000 PHY 0x6, RTL8211F)
+  eth1 -> ethernet@e6000 (WAN2, RGMII-ID, mdio@fc000 PHY 0x4, RTL8211F)
+  eth2 -> ethernet@e0000 (LAN0, QSGMII,   mdio@fd000 PHY 0x8, 0x001cc942)
+  eth3 -> ethernet@e2000 (LAN1, QSGMII,   mdio@fd000 PHY 0x9, 0x001cc942)
+  eth4 -> ethernet@e8000 (LAN2, QSGMII,   mdio@fd000 PHY 0xa, 0x001cc942)
+  eth5 -> ethernet@ea000 (LAN3, QSGMII,   mdio@fd000 PHY 0xb, 0x001cc942)
+
+NOTE: Only LAN1 (ethernet@e2000) has been physically cable-verified so far;
+the remaining 5 positions match Cambium's stock S21rename_eth script and
+await a full 6-port physical cable sweep.
+
+Apply AFTER data/vyos-1x-027-ls1046a-fman-port-order.patch.
+---
+diff --git a/python/vyos/ifconfig/ifname_store.py b/python/vyos/ifconfig/ifname_store.py
+--- a/python/vyos/ifconfig/ifname_store.py
++++ b/python/vyos/ifconfig/ifname_store.py
+@@ -175,20 +175,39 @@ _LS1046A_FMAN_PORTS = {
+     'ethernet@f0000': 3,  # FMan MAC9,  left SFP+
+     'ethernet@f2000': 4,  # FMan MAC10, right SFP+
+ }
++
++# NXP LS1043A (Cambium NSE 3000): FMan v3L MAC device-tree node -> front-panel
++# position matching stock /etc/init.d/S21rename_eth.
++_NSE3000_FMAN_PORTS = {
++    'ethernet@e4000': 0,  # WAN1 (RGMII-ID, mdio@fc000 PHY 0x6)
++    'ethernet@e6000': 1,  # WAN2 (RGMII-ID, mdio@fc000 PHY 0x4)
++    'ethernet@e0000': 2,  # LAN0 (QSGMII,   mdio@fd000 PHY 0x8)
++    'ethernet@e2000': 3,  # LAN1 (QSGMII,   mdio@fd000 PHY 0x9)
++    'ethernet@e8000': 4,  # LAN2 (QSGMII,   mdio@fd000 PHY 0xa)
++    'ethernet@ea000': 5,  # LAN3 (QSGMII,   mdio@fd000 PHY 0xb)
++}
+ _DT_COMPATIBLE = Path('/proc/device-tree/compatible')
+ 
+ 
+ def board_port_index(ifname: str, sys_class_net: str = '/sys/class/net',
+                      compatible: Path = None) -> int:
+-    """Front-panel position of an LS1046A FMan port, from its DT node - a
+-    fixed hardware property, unlike the probe order. _LABEL_UNKNOWN on any
++    """Front-panel position of a Layerscape FMan port, from its DT node - a
++    fixed hardware property, unlike the probe order. _LABEL_UNKNOWN on any
+     other hardware.
+     """
+     try:
+-        if b'fsl,ls1046a' not in (compatible or _DT_COMPATIBLE).read_bytes():
+-            return _LABEL_UNKNOWN
++        compat = (compatible or _DT_COMPATIBLE).read_bytes()
+     except OSError:
+         return _LABEL_UNKNOWN
++    if b'fsl,ls1046a' in compat:
++        port_map = _LS1046A_FMAN_PORTS
++    elif b'cambium,nse3000' in compat:
++        port_map = _NSE3000_FMAN_PORTS
++    else:
++        return _LABEL_UNKNOWN
+     node = Path(sys_class_net) / ifname / 'device' / 'of_node'
+-    return _LS1046A_FMAN_PORTS.get(os.path.basename(os.path.realpath(node)),
+-                                   _LABEL_UNKNOWN)
++    return port_map.get(os.path.basename(os.path.realpath(node)),
++                        _LABEL_UNKNOWN)

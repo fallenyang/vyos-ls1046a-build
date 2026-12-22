@@ -131,7 +131,7 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 
 ## 6. Open Items / Next Steps
 
-- [ ] **6-port physical cable sweep:** Verify WAN1 (`e4000`), WAN2 (`e6000`), LAN0 (`e0000`), LAN2 (`e8000`), and LAN3 (`ea000`) link-up and ping, then apply `boards/ls1043a/vyos-1x/vyos-1x-ls1043a-nse3000-port-order.patch`.
+- [ ] **6-port physical cable sweep:** Verify WAN1 (`e4000`), WAN2 (`e6000`), LAN0 (`e0000`), LAN2 (`e8000`), and LAN3 (`ea000`) link-up and ping, then apply `boards/ls1043a/patches/vyos-1x-ls1043a-nse3000-port-order.patch`.
 - [ ] **Guard `vyos-1x-029-arm64-hw-info.patch`** so non-Mono boards don't display `Hardware vendor: Mono`.
 - [ ] **Guard DWC3 patch `4006`** on `of_machine_is_compatible("fsl,ls1046a")` (or confirm quirks benefit LS1043A too).
 - [ ] **CI integration:** Wire `BOARD=ls1043a` into `bin/ci-*.sh` to produce native NSE 3000 artifacts (without `fdo.ko`, with `fsl-ls1043a-nse3000.dtb`, `fw_env.config`, `vyos-boot-confirm-ls1043a`).
