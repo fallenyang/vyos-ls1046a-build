@@ -18,7 +18,7 @@ Board layer artifacts live under [`boards/ls1043a/`](../boards/ls1043a/).
 | **FMan / Microcode** | FMan **v3L** @ 500 MHz, ucode **`106.4.18`** (eMMC `0x900000`) | FMan v3H @ 700 MHz, ucode `210.10.1` |
 | **QE Firmware** | `0.0.1 for LS1021a r1.0` (eMMC `0x940000`) | — |
 | **Storage** | **8 GB eMMC** (`DG4008`, `7.28 GiB`, 8-bit HS200, `big-endian`, `dma-coherent`) | 64 MiB QSPI NOR + 32 GB eMMC |
-| **Ethernet** | **6× 1G direct FMan mEMACs** (no switch, no 10G SFP+) | 3× 1G SGMII (GPY115C) + 2× 10G SFP+ |
+| **Ethernet** | **6× 1G direct FMan mEMACs** (no switch, no 10G SFP+): 2× dual-mode RJ45/SFP combo (`WAN1`/`WAN2`, `RTL8211F`) + 4× single RJ45 (`LAN0`–`LAN3`, QSGMII `0x001cc942`) | 3× 1G SGMII (GPY115C) + 2× 10G SFP+ |
 | **CAAM Crypto** | Era 8, 3 job rings, QI=1, RNG4 SH0/SH1 + PKC + `caam-qi` | CAAM SEC 5.4 |
 | **Thermal Zones** | 5× on-die zones (`ddr`, `serdes`, `fman`, `cluster`, `sec`; ~54–55 °C idle) | On-die + EMC2305/INA234 |
 | **Console** | `ttyS0` @ `0x21c0500` (`115200 8N1`) | `ttyS0` @ `0x21c0500` (`115200 8N1`) |
@@ -66,14 +66,16 @@ Disassembling BL33 from the FIP image (`uboot_r35.bin`, BL31 @ `0x88` size `0xb6
 
 ## 3. Ethernet PHYs & FMan MAC Mapping
 
-| Linux 6.18 Probe Name | FMan MAC Node | Mode | MDIO / PHY Addr | PHY ID | Bound Driver | Stock `S21rename_eth` | Live Physical Test |
+| Linux 6.18 Probe Name | FMan MAC Node | Mode | MDIO / PHY Addr | PHY ID | Bound Driver | Stock `S21rename_eth` / Chassis | Live Physical Test |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `eth0` | `ethernet@e0000` | `qsgmii` | `fd000:08` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth2` (LAN0) | Probed (pending cable sweep) |
-| `eth1` | `ethernet@e2000` | `qsgmii` | `fd000:09` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth3` (LAN1) | **VERIFIED** (`UP,LOWER_UP`, ping `0.182 ms`, SSH OK) |
-| `eth2` | `ethernet@e4000` | `rgmii-id` | `fc000:06` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth0` (WAN1) | Probed (pending cable sweep) |
-| `eth3` | `ethernet@e6000` | `rgmii-id` | `fc000:04` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth1` (WAN2) | Probed (pending cable sweep) |
-| `eth4` | `ethernet@e8000` | `qsgmii` | `fd000:0a` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth4` (LAN2) | Probed (pending cable sweep) |
-| `eth5` | `ethernet@ea000` | `qsgmii` | `fd000:0b` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth5` (LAN3) | Probed (pending cable sweep) |
+| `eth0` | `ethernet@e0000` | `qsgmii` | `fd000:08` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth2` (`LAN0`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.208 ms`, 0% loss) |
+| `eth1` | `ethernet@e2000` | `qsgmii` | `fd000:09` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth3` (`LAN1`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.182 ms`, SSH OK) |
+| `eth2` | `ethernet@e4000` | `rgmii-id` | `fc000:06` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth0` (`WAN1`, dual RJ45/SFP) | **VERIFIED** (`1000Mb/s Full`, ping `0.198 ms`, 0% loss) |
+| `eth3` | `ethernet@e6000` | `rgmii-id` | `fc000:04` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth1` (`WAN2`, dual RJ45/SFP) | **VERIFIED** (`1000Mb/s Full`, ping `0.199 ms`, 0% loss) |
+| `eth4` | `ethernet@e8000` | `qsgmii` | `fd000:0a` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth4` (`LAN2`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.203 ms`, 0% loss) |
+| `eth5` | `ethernet@ea000` | `qsgmii` | `fd000:0b` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth5` (`LAN3`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.173 ms`, 0% loss) |
+
+*(Note: All 6 ports are equal, independent L3 Ethernet interfaces in VyOS — `WAN1`/`WAN2`/`LAN0`–`LAN3` refer only to chassis labels. SFP fiber mode on `WAN1`/`WAN2` has not yet been tested with an SFP transceiver.)*
 
 - Internal PCS PHY `0x01ae1000:00` reports `0x0083e400` (`fsl,lynx-pcs`).
 - `ethernet@f0000` (10GEC1 on LS1043A-RDB) does not exist on NSE 3000 and is `status = "disabled"` in `fsl-ls1043a-nse3000.dts`.
@@ -131,7 +133,8 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 
 ## 6. Open Items / Next Steps
 
-- [ ] **6-port physical cable sweep:** Verify WAN1 (`e4000`), WAN2 (`e6000`), LAN0 (`e0000`), LAN2 (`e8000`), and LAN3 (`ea000`) link-up and ping, then apply `boards/ls1043a/patches/vyos-1x-ls1043a-nse3000-port-order.patch`.
+- [x] **6-port physical cable sweep:** All 6/6 RJ45 ports (`WAN1` `e4000`, `WAN2` `e6000`, `LAN0` `e0000`, `LAN1` `e2000`, `LAN2` `e8000`, `LAN3` `ea000`) physically verified at `1000Mb/s Full`, `0%` packet loss (`0.173–0.208 ms` avg RTT).
+- [ ] **SFP fiber test:** Verify `WAN1`/`WAN2` dual-mode combo SFP cages with an SFP module.
 - [ ] **Guard `vyos-1x-029-arm64-hw-info.patch`** so non-Mono boards don't display `Hardware vendor: Mono`.
 - [ ] **Guard DWC3 patch `4006`** on `of_machine_is_compatible("fsl,ls1046a")` (or confirm quirks benefit LS1043A too).
 - [ ] **CI integration:** Wire `BOARD=ls1043a` into `bin/ci-*.sh` to produce native NSE 3000 artifacts (without `fdo.ko`, with `fsl-ls1043a-nse3000.dtb`, `fw_env.config`, `vyos-boot-confirm-ls1043a`).

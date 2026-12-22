@@ -12,9 +12,9 @@ the Cambium NSE 3000 (cambium,nse3000) to the stock front-panel naming from
   eth4 -> ethernet@e8000 (LAN2, QSGMII,   mdio@fd000 PHY 0xa, 0x001cc942)
   eth5 -> ethernet@ea000 (LAN3, QSGMII,   mdio@fd000 PHY 0xb, 0x001cc942)
 
-NOTE: Only LAN1 (ethernet@e2000) has been physically cable-verified so far;
-the remaining 5 positions match Cambium's stock S21rename_eth script and
-await a full 6-port physical cable sweep.
+All 6/6 ports physically verified on live Cambium NSE 3000 at 1000Mb/s
+Full Duplex, 0% packet loss (0.173-0.208 ms avg RTT) over copper RJ45.
+WAN1 and WAN2 are dual-mode RJ45/SFP combo ports (SFP mode untested).
 
 Apply AFTER data/vyos-1x-027-ls1046a-fman-port-order.patch.
 ---
