@@ -9,8 +9,8 @@ name: Report upstream kernel drift vs versions.lock
 # A push triggers nothing: CI builds run only on explicit workflow_dispatch.
 
 on:
-  schedule:
-    - cron: "0 7 * * *"   # Daily at 07:00 UTC
+  # schedule:
+  #   - cron: "0 7 * * *"   # Daily at 07:00 UTC — disabled on fork (manual only)
   workflow_dispatch:
 
 jobs:

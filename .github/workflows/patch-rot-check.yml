@@ -26,8 +26,8 @@ name: Patch rot check
 # interfaces_ethernet.xml.in).
 
 on:
-  schedule:
-    - cron: "0 6 * * 1"   # Mondays 06:00 UTC
+  # schedule:
+  #   - cron: "0 6 * * 1"   # Mondays 06:00 UTC — disabled on fork (manual only)
   workflow_dispatch:
 
 jobs:

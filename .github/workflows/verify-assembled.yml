@@ -26,15 +26,15 @@ name: Pre-compile assembled source verification
 #   4. Downloadable `verify-report-*` workflow artifact & Discord CI channel
 
 on:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - 'version*.json'
-      - '**.md'
-  schedule:
-    # Weekly Monday 06:00 UTC to catch newly disclosed CVEs, rule updates, and upstream drift.
-    - cron: '0 6 * * 1'
+  # push:
+  #   branches:
+  #     - main
+  #   paths-ignore:
+  #     - 'version*.json'
+  #     - '**.md'
+  # schedule:
+  #   # Weekly Monday 06:00 UTC to catch newly disclosed CVEs, rule updates, and upstream drift.
+  #   - cron: '0 6 * * 1'
   workflow_dispatch:
     inputs:
       coderabbit:
