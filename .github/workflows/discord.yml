@@ -156,7 +156,7 @@ jobs:
           echo "summary_b64=$(printf '%s' "${SUMMARY}" | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       # Sonar analyses only main, so only a main release card shows its badges.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ inputs.status == 'success' && inputs.build_branch == 'main' }}
         continue-on-error: true
         with:
