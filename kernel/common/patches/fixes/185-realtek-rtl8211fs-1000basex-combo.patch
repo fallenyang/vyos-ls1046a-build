@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fallenyang <fallenyang@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:55:00 -0600
+Subject: [PATCH] net: phy: realtek: support RTL8211FS 1000BASE-X combo mode
+
+On the RTL8211FS (PHY ID 0x001cc916, RGMII-to-UTP/Fiber auto-detect combo
+PHY), the standard IEEE Clause 22 registers 0x00..0x0f mirror whichever
+media is currently active:
+
+- In UTP copper mode, MII_ESTATUS (0x0f) advertises ESTATUS_1000_TFULL
+  (0x2000 on idle link) and PHYSR (page 0xa43, reg 0x12) reports speed/duplex.
+- In Fiber/SFP 1000BASE-X mode (both optical and 1000BASE-T RJ45 SFPs),
+  MII_ESTATUS reports ESTATUS_1000_XFULL (0x8000), MII_LPA (0x05) uses
+  Clause 37 1000BASE-X encoding (e.g. 0x40a0), and page 0xa43 reg 0x12
+  remains a UTP-only register (0x5000, speed bits [5:4]=00, duplex [3]=0).
+
+Dedicated Fiber registers at page 0xdc0 regs 0x10..0x13 remain accessible
+in both modes, with 0xdc0:0x12/0x13 returning the PHY ID (0x001c:0xc916).
+
+Previously, RTL8211F used rtlgen_read_status() and default copper
+genphy_config_aneg():
+1. rtlgen_read_status() misdecoded 1000BASE-X MII_LPA as copper 10/100 and
+   overwrote speed/duplex from UTP-only PHYSR (0x5000) to 10Mbps/Half,
+   misprogramming the MAC while RGMII ran at 1000Mbps/Full and triggering
+   DPAA1 "Err FD status = 0x00040000".
+2. Copper genphy_config_aneg() clobbered Fiber MII_ADVERTISE (0x04) from
+   0x0020 (ADVERTISE_1000XFULL) to 0x0140, dropping the SFP link on any
+   ethtool/aneg reconfiguration.
+
+Detect active 1000BASE-X mode via MII_ESTATUS, detect RTL8211FS Fiber
+capability via page 0xdc0 PHYID1/PHYID2 (so cold-booting in either mode
+preserves hot-swap capabilities), and dispatch config_aneg/read_status to
+Clause 37 helpers when in Fiber mode. Copper-only RTL8211F variants are
+unaffected.
+
+Verified on Cambium Networks NSE 3000 (LS1043A, WAN1/eth2, PHYAD 6).
+---
+ drivers/net/phy/realtek/realtek_main.c | 128 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 127 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/phy/realtek/realtek_main.c b/drivers/net/phy/realtek/realtek_main.c
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -106,6 +106,11 @@
+ #define RTL8211F_RXCR				0x15
+ #define RTL8211F_RX_DELAY			BIT(3)
+ 
++/* RTL8211FS SerDes/Fiber registers */
++#define RTL8211FS_FIBER_PAGE			0xdc0
++#define RTL8211FS_FIBER_PHYID1			0x12
++#define RTL8211FS_FIBER_PHYID2			0x13
++
+ /* RTL8211F WOL settings */
+ #define RTL8211F_WOL_PAGE		0xd8a
+ #define RTL8211F_WOL_SETTINGS_EVENTS		16
+@@ -1127,6 +1132,125 @@
+ 	return 0;
+ }
+ 
++static bool rtl8211f_is_fiber_mode(struct phy_device *phydev)
++{
++	int val;
++
++	val = phy_read(phydev, MII_ESTATUS);
++	if (val < 0)
++		return false;
++
++	return (val & (ESTATUS_1000_XFULL | ESTATUS_1000_XHALF)) &&
++	       !(val & (ESTATUS_1000_TFULL | ESTATUS_1000_THALF));
++}
++
++static bool rtl8211fs_has_fiber(struct phy_device *phydev)
++{
++	int id1, id2;
++
++	id1 = phy_read_paged(phydev, RTL8211FS_FIBER_PAGE,
++			     RTL8211FS_FIBER_PHYID1);
++	if (id1 < 0)
++		return false;
++
++	id2 = phy_read_paged(phydev, RTL8211FS_FIBER_PAGE,
++			     RTL8211FS_FIBER_PHYID2);
++	if (id2 < 0)
++		return false;
++
++	return (((u32)id1 << 16) | id2) == phydev->phy_id;
++}
++
++static int rtl8211f_get_features(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = genphy_read_abilities(phydev);
++	if (ret)
++		return ret;
++
++	if (rtl8211fs_has_fiber(phydev)) {
++		/* RTL8211FS is a UTP/Fiber combo PHY whose standard MII
++		 * registers mirror whichever media is currently selected.
++		 * Advertise both UTP and 1000BASE-X capabilities so booting
++		 * in either mode preserves hot-swap to the other.
++		 */
++		linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,
++				 phydev->supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_1000baseX_Full_BIT,
++				 phydev->supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_TP_BIT,
++				 phydev->supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_10baseT_Half_BIT,
++				 phydev->supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_10baseT_Full_BIT,
++				 phydev->supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_100baseT_Half_BIT,
++				 phydev->supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_100baseT_Full_BIT,
++				 phydev->supported);
++		linkmode_set_bit(ETHTOOL_LINK_MODE_1000baseT_Full_BIT,
++				 phydev->supported);
++	}
++
++	return 0;
++}
++
++static int rtl8211f_config_aneg(struct phy_device *phydev)
++{
++	if (rtl8211f_is_fiber_mode(phydev))
++		return genphy_c37_config_aneg(phydev);
++
++	return genphy_config_aneg(phydev);
++}
++
++static int rtl8211f_read_status(struct phy_device *phydev)
++{
++	if (rtl8211f_is_fiber_mode(phydev)) {
++		bool changed = false;
++		int ret;
++
++		if (phydev->port != PORT_FIBRE)
++			phydev->link = 0;
++
++		phydev->port = PORT_FIBRE;
++		phydev->mdix = ETH_TP_MDI_INVALID;
++		phydev->master_slave_state = MASTER_SLAVE_STATE_UNSUPPORTED;
++
++		ret = genphy_c37_read_status(phydev, &changed);
++		if (ret < 0)
++			return ret;
++
++		if (!phydev->link)
++			return 0;
++
++		if (phydev->autoneg == AUTONEG_DISABLE &&
++		    phydev->speed == SPEED_UNKNOWN) {
++			phydev->speed = SPEED_1000;
++		} else if (phydev->autoneg == AUTONEG_ENABLE &&
++			   phydev->autoneg_complete &&
++			   phydev->speed == SPEED_UNKNOWN) {
++			int lpa = phy_read(phydev, MII_LPA);
++
++			if (lpa < 0)
++				return lpa;
++
++			if (lpa & LPA_1000XFULL) {
++				phydev->speed = SPEED_1000;
++				phydev->duplex = DUPLEX_FULL;
++			} else if (lpa & LPA_1000XHALF) {
++				phydev->speed = SPEED_1000;
++				phydev->duplex = DUPLEX_HALF;
++			}
++		}
++
++		return 0;
++	}
++
++	phydev->port = PORT_TP;
++	return rtlgen_read_status(phydev);
++}
++
+ static int rtlgen_read_vend2(struct phy_device *phydev, int regnum)
+ {
+ 	return __mdiobus_c45_read(phydev->mdio.bus, 0, MDIO_MMD_VEND2, regnum);
+@@ -1816,7 +1940,9 @@
+ 		.name		= "RTL8211F Gigabit Ethernet",
+ 		.probe		= rtl8211f_probe,
+ 		.config_init	= &rtl8211f_config_init,
+-		.read_status	= rtlgen_read_status,
++		.get_features	= rtl8211f_get_features,
++		.config_aneg	= rtl8211f_config_aneg,
++		.read_status	= rtl8211f_read_status,
+ 		.config_intr	= &rtl8211f_config_intr,
+ 		.handle_interrupt = rtl8211f_handle_interrupt,
+ 		.set_wol	= rtl8211f_set_wol,

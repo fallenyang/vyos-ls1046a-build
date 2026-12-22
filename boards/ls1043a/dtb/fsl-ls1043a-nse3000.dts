@@ -101,11 +101,17 @@
 
 	ethernet@e4000 {
 		phy-handle = <&rgmii_phy1>;
+		/* Stock U-Boot 2018.09.3 fdt_fixup_phy_connection() overwrites
+		 * phy-connection-type to "rgmii-txid" in RAM; Linux of_get_phy_mode()
+		 * prefers phy-mode so RTL8211FS keeps its 2ns RX delay enabled.
+		 */
+		phy-mode = "rgmii-id";
 		phy-connection-type = "rgmii-id";
 	};
 
 	ethernet@e6000 {
 		phy-handle = <&rgmii_phy2>;
+		phy-mode = "rgmii-id";
 		phy-connection-type = "rgmii-id";
 	};
 

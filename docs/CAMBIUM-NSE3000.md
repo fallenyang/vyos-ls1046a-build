@@ -70,12 +70,61 @@ Disassembling BL33 from the FIP image (`uboot_r35.bin`, BL31 @ `0x88` size `0xb6
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `eth0` | `ethernet@e0000` | `qsgmii` | `fd000:08` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth2` (`LAN0`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.208 ms`, 0% loss) |
 | `eth1` | `ethernet@e2000` | `qsgmii` | `fd000:09` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth3` (`LAN1`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.182 ms`, SSH OK) |
-| `eth2` | `ethernet@e4000` | `rgmii-id` | `fc000:06` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth0` (`WAN1`, dual RJ45/SFP) | **VERIFIED** (`1000Mb/s Full`, ping `0.198 ms`, 0% loss) |
-| `eth3` | `ethernet@e6000` | `rgmii-id` | `fc000:04` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth1` (`WAN2`, dual RJ45/SFP) | **VERIFIED** (`1000Mb/s Full`, ping `0.199 ms`, 0% loss) |
+| `eth2` | `ethernet@e4000` | `rgmii-id` (`phy-mode`) | `fc000:06` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth0` (`WAN1`, dual RJ45/SFP) | **VERIFIED** copper (`1000Mb/s Full`, `0.198 ms`) + **RJ45 SFP** (`1000Mb/s Full`, `Port: FIBRE`, `0.312–0.348 ms`, `734–817 Mbps` TCP, `0%` loss) |
+| `eth3` | `ethernet@e6000` | `rgmii-id` (`phy-mode`) | `fc000:04` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth1` (`WAN2`, dual RJ45/SFP) | **VERIFIED** copper (`1000Mb/s Full`, ping `0.199 ms`, 0% loss) |
 | `eth4` | `ethernet@e8000` | `qsgmii` | `fd000:0a` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth4` (`LAN2`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.203 ms`, 0% loss) |
 | `eth5` | `ethernet@ea000` | `qsgmii` | `fd000:0b` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth5` (`LAN3`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.173 ms`, 0% loss) |
 
-*(Note: All 6 ports are equal, independent L3 Ethernet interfaces in VyOS — `WAN1`/`WAN2`/`LAN0`–`LAN3` refer only to chassis labels. SFP fiber mode on `WAN1`/`WAN2` has not yet been tested with an SFP transceiver.)*
+*(Note: All 6 ports are equal, independent L3 Ethernet interfaces in VyOS — `WAN1`/`WAN2`/`LAN0`–`LAN3` refer only to chassis labels. Both WAN1/WAN2 SFP cages speak `1000BASE-X` via `RTL8211FS` and support **both** optical fiber SFPs and 1000BASE-T RJ45 copper SFPs.)*
+
+### I2C Bus Map (Verified Live)
+
+| Bus | Devices Found | Role |
+| :--- | :--- | :--- |
+| `i2c-0` | `0x20`, `0x21` | `PCA9555` GPIO expanders (`0x20` reg 2 bit `0x40` drives Cloud LED per stock `cloud_led.sh`; `0x21` likely SFP control/LEDs) |
+| `i2c-1`, `i2c-2` | (empty with only WAN1 SFP inserted) | One likely hosts the WAN2 SFP cage |
+| `i2c-3` | `0x50`, `0x56` | **WAN1 SFP cage** (`0x50` EEPROM: `CIENA-XGI XCVR-B00CRJ`; `0x56` copper SFP internal PHY MDIO-over-I2C) |
+
+### WAN1 SFP / `RTL8211FS` Combo-PHY Root Causes & Fixes (Verified Live)
+
+Testing two `CIENA-XGI XCVR-B00CRJ` 1000BASE-T RJ45 SFPs in **WAN1** (`eth2`, `fc000:06`, `RTL8211FS` `0x001cc916`) reproduced two independent issues on unpatched VyOS `6.18.68-1-vyos`:
+
+1. **`RTL8211FS` 1000BASE-X combo-PHY driver bug** — fixed by [`kernel/common/patches/fixes/185-realtek-rtl8211fs-1000basex-combo.patch`](../kernel/common/patches/fixes/185-realtek-rtl8211fs-1000basex-combo.patch) (staged in `bin/ci-setup-kernel.sh`):
+   - Live MDIO dump comparing `eth2` (SFP active, Fiber) vs. `eth3` (no SFP, UTP idle):
+     ```text
+     === eth2 PHY 6 (SFP / Fiber mode) ===
+     pg 0000: 00=1140 01=61ad 04=0020 05=40a0 09=0000 0a=0000 0f=8000 1a=5000
+     pg 0a43: 12=5000 18=2118 19=4843 1a=5000 1d=0000
+     pg 0d08: 11=0111 15=0011 16=0000 18=2118
+     pg 0d40: 10=05a2 11=0001 12=4505 16=0000
+     pg 0dc0: 00=1140 01=61ad 04=0020 05=40a0 0f=8000 10=1140 11=61ad 12=001c 13=c916
+
+     === eth3 PHY 4 (UTP copper idle, no SFP) ===
+     pg 0000: 00=1040 01=7989 04=0d41 05=0000 09=0200 0a=0000 0f=2000 1a=5000
+     pg 0a43: 12=5000 18=2118 19=0843 1a=5000 1d=0000
+     pg 0d08: 11=0101 15=0011 16=0000 18=2118
+     pg 0d40: 10=0522 11=0001 12=4105 16=0000
+     pg 0dc0: 00=1040 01=7989 04=0d41 05=0000 0f=2000 10=1140 11=6189 12=001c 13=c916
+     ```
+   - Standard regs `0x00..0x0f` (mirrored on pages `0x0a40` and `0x0dc0:0x00..0x0f`) follow the currently active media (`MII_ESTATUS = 0x8000` in Fiber vs. `0x2000` in UTP idle), while `page 0x0dc0` regs `0x10..0x13` are always the Fiber registers (`0x12:0x13 = 0x001c:0xc916`).
+   - **Bug 1a:** `rtlgen_read_status()` called copper `genphy_read_status()` and read UTP-only `PHYSR` (`page 0xa43, reg 0x12 = 0x5000`), misreporting `10Mbps/Half` and misprogramming the FMan MAC while RGMII ran at 1000M/Full, causing `Err FD status = 0x00040000`.
+   - **Bug 1b:** Copper `genphy_config_aneg()` clobbered Fiber `MII_ADVERTISE` (`0x04`) from `0x0020` (`ADVERTISE_1000XFULL`) to `0x0140`, dropping the SFP link on `ethtool`/aneg changes.
+   - **Fix:** `185-realtek-rtl8211fs-1000basex-combo.patch` detects active `1000BASE-X` via `MII_ESTATUS`, detects combo `RTL8211FS` via `0xdc0:0x12/0x13` (advertising both `1000baseT/Full` and `1000baseX/Full` regardless of boot media), and routes `config_aneg`/`read_status` to Clause 37 helpers (`genphy_c37_config_aneg`, `genphy_c37_read_status`) in Fiber mode.
+
+2. **Stock U-Boot `fdt_fixup_phy_connection()` clearing `RTL8211F_RX_DELAY`** — fixed in [`boards/ls1043a/dtb/fsl-ls1043a-nse3000.dts`](../boards/ls1043a/dtb/fsl-ls1043a-nse3000.dts):
+   - Even though both stock `fsl-ls1043a-rdb-sdk.dtb` and `fsl-ls1043a-nse3000.dts` specify `phy-connection-type = "rgmii-id"`, stock U-Boot 2018.09.3 `drivers/net/fm/init.c:255` (`fdt_fixup_phy_connection()`) overwrites `phy-connection-type` on `ethernet@e4000` and `ethernet@e6000` to `"rgmii-txid"` in RAM at `booti` time.
+   - Stock kernel 5.10 used `Generic PHY` and U-Boot's Realtek driver only touches TX delay (`0x11`), so neither cleared RX delay. Linux 6.18's `rtl8211f_config_init()` sees `rgmii-txid` and explicitly clears `RTL8211F_RX_DELAY` (`BIT(3)`) in `page 0xd08, reg 0x15` (`0x0019 -> 0x0011`), dropping 100% of Gigabit RX frames (`bmi_rx_frames = 0` while TX ARPs reached the host).
+   - **Fix:** Linux `net/core/of_net.c:34` `of_get_phy_mode()` checks `"phy-mode"` **before** `"phy-connection-type"`. Setting `phy-mode = "rgmii-id";` on `ethernet@e4000` and `ethernet@e6000` ensures Linux 6.18 configures `rgmii-id` automatically on cold boot without touching U-Boot.
+
+3. **Before/After Live Verification on WAN1 (`eth2`, `CIENA-XGI XCVR-B00CRJ` RJ45 SFP):**
+   - **Before (unpatched `6.18.68-1-vyos`):** `10Mbps/Half`, `Port: Twisted Pair`, repeated `Err FD status = 0x00040000`, `ethtool -s eth2 autoneg on` dropped link (`0x04 -> 0x0140`).
+   - **After (patched `6.18.68-1-vyos-rtl` + `phy-mode = "rgmii-id"` DTB):**
+     - Cold-boot `dmesg`: `configuring for phy/rgmii-id link mode`, `Link is Up - 1Gbps/Full - flow control rx/tx`, **`0` `Err FD status`**.
+     - `ethtool eth2`: `Supported ports: [ TP MII FIBRE ]`, `1000baseT/Full` + `1000baseX/Full`, `Link partner advertised: 1000baseX/Full`, **`Speed: 1000Mb/s`, `Duplex: Full`, `Auto-negotiation: on`, `Port: FIBRE`, `Link detected: yes`**.
+     - `ethtool -r eth2`: Preserved `04=0020`, cleanly relinked at `1Gbps/Full - flow control rx/tx`.
+     - Ping (50 pkts warm / 20 pkts cold boot, zero manual MDIO writes): **`0%` packet loss**, `0.312 ms` avg RTT (warm) / `0.348 ms` avg RTT (cold).
+     - Single-stream Python TCP (100 MiB): **`733.7 Mbps` RX** (`751.6 Mbps` host TX, `1.143s`), **`816.7 Mbps` TX** (`798.6 Mbps` host RX, `1.027s`).
+     - `ip -s link show eth2`: RX `102,958` pkts (`0` err / `0` drop / `0` missed), TX `92,114` pkts (`0` err / `0` drop).
 
 - Internal PCS PHY `0x01ae1000:00` reports `0x0083e400` (`fsl,lynx-pcs`).
 - `ethernet@f0000` (10GEC1 on LS1043A-RDB) does not exist on NSE 3000 and is `status = "disabled"` in `fsl-ls1043a-nse3000.dts`.
@@ -134,7 +183,9 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 ## 6. Open Items / Next Steps
 
 - [x] **6-port physical cable sweep:** All 6/6 RJ45 ports (`WAN1` `e4000`, `WAN2` `e6000`, `LAN0` `e0000`, `LAN1` `e2000`, `LAN2` `e8000`, `LAN3` `ea000`) physically verified at `1000Mb/s Full`, `0%` packet loss (`0.173–0.208 ms` avg RTT).
-- [ ] **SFP fiber test:** Verify `WAN1`/`WAN2` dual-mode combo SFP cages with an SFP module.
+- [x] **WAN1 RJ45 SFP fix & verification:** Fixed `RTL8211FS` 1000BASE-X combo-PHY bug (`185-realtek-rtl8211fs-1000basex-combo.patch`) and stock U-Boot `rgmii-txid` rewrite (`phy-mode = "rgmii-id"` in `fsl-ls1043a-nse3000.dts`); cold-boot verified on `WAN1` (`eth2`) at `1000Mb/s Full`, `Port: FIBRE`, `0` `Err FD status`, `733.7 Mbps` RX / `816.7 Mbps` TX TCP.
+- [ ] **WAN2 SFP & optical SFP check (optional):** Confirm which I2C bus (`i2c-1` or `i2c-2`) hosts `WAN2`'s SFP cage and optionally test an optical `1000BASE-SX/LX` SFP module.
+- [ ] **Pure-VyOS eMMC option (optional):** Once validated, optionally repurpose `mmcblk0p1` + `mmcblk0p3` for A/B VyOS or larger root storage (keeping raw `0..64 MiB` bootloader/FMan/factory TLV untouched).
 - [ ] **Guard `vyos-1x-029-arm64-hw-info.patch`** so non-Mono boards don't display `Hardware vendor: Mono`.
 - [ ] **Guard DWC3 patch `4006`** on `of_machine_is_compatible("fsl,ls1046a")` (or confirm quirks benefit LS1043A too).
 - [ ] **CI integration:** Wire `BOARD=ls1043a` into `bin/ci-*.sh` to produce native NSE 3000 artifacts (without `fdo.ko`, with `fsl-ls1043a-nse3000.dtb`, `fw_env.config`, `vyos-boot-confirm-ls1043a`).

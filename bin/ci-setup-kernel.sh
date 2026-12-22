@@ -938,6 +938,17 @@ else
     echo "ERROR: $LYNX_10G_CDR_PATCH missing"; exit 1
 fi
 
+# RTL8211FS combo PHY (UTP/Fiber auto-detect, e.g. Cambium NSE 3000 WAN1/WAN2):
+# in 1000BASE-X mode, standard regs mirror Fiber while page 0xa43:0x12 remains
+# UTP-only; route aneg/status through Clause 37 helpers instead of copper paths.
+RTL8211FS_COMBO_PATCH="$COMMON_FIXES_DIR/185-realtek-rtl8211fs-1000basex-combo.patch"
+if [ -f "$RTL8211FS_COMBO_PATCH" ]; then
+    echo "### Staging $(basename "$RTL8211FS_COMBO_PATCH") (RTL8211FS 1000BASE-X combo PHY support)"
+    cp "$RTL8211FS_COMBO_PATCH" "$KERNEL_PATCHES/"
+else
+    echo "ERROR: $RTL8211FS_COMBO_PATCH missing"; exit 1
+fi
+
 ### FDO in-tree kernel patches: none.
 #
 # There is no flavor-gated patch bucket any more. This block used to stage
