@@ -71,7 +71,7 @@ Disassembling BL33 from the FIP image (`uboot_r35.bin`, BL31 @ `0x88` size `0xb6
 | `eth0` | `ethernet@e0000` | `qsgmii` | `fd000:08` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth2` (`LAN0`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.208 ms`, 0% loss) |
 | `eth1` | `ethernet@e2000` | `qsgmii` | `fd000:09` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth3` (`LAN1`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.182 ms`, SSH OK) |
 | `eth2` | `ethernet@e4000` | `rgmii-id` (`phy-mode`) | `fc000:06` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth0` (`WAN1`, dual RJ45/SFP) | **VERIFIED** copper (`1000Mb/s Full`, `0.198 ms`) + **RJ45 SFP** (`1000Mb/s Full`, `Port: FIBRE`, `0.312–0.348 ms`, `734–817 Mbps` TCP, `0%` loss) |
-| `eth3` | `ethernet@e6000` | `rgmii-id` (`phy-mode`) | `fc000:04` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth1` (`WAN2`, dual RJ45/SFP) | **VERIFIED** copper (`1000Mb/s Full`, ping `0.199 ms`, 0% loss) |
+| `eth3` | `ethernet@e6000` | `rgmii-id` (`phy-mode`) | `fc000:04` | `0x001cc916` | `RTL8211F Gigabit Ethernet` | `eth1` (`WAN2`, dual RJ45/SFP) | **VERIFIED** copper (`1000Mb/s Full`, `0.199 ms`) + **RJ45 SFP** (`1000Mb/s Full`, `Port: FIBRE`, `0.331 ms`, `858–920 Mbps` TCP, `0%` loss) |
 | `eth4` | `ethernet@e8000` | `qsgmii` | `fd000:0a` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth4` (`LAN2`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.203 ms`, 0% loss) |
 | `eth5` | `ethernet@ea000` | `qsgmii` | `fd000:0b` | `0x001cc942` | `RTL8365MB-VC Gigabit Ethernet` | `eth5` (`LAN3`, single RJ45) | **VERIFIED** (`1000Mb/s Full`, ping `0.173 ms`, 0% loss) |
 
@@ -82,7 +82,8 @@ Disassembling BL33 from the FIP image (`uboot_r35.bin`, BL31 @ `0x88` size `0xb6
 | Bus | Devices Found | Role |
 | :--- | :--- | :--- |
 | `i2c-0` | `0x20`, `0x21` | `PCA9555` GPIO expanders (`0x20` reg 2 bit `0x40` drives Cloud LED per stock `cloud_led.sh`; `0x21` likely SFP control/LEDs) |
-| `i2c-1`, `i2c-2` | (empty with only WAN1 SFP inserted) | One likely hosts the WAN2 SFP cage |
+| `i2c-1` | `0x50`, `0x56` | **WAN2 SFP cage** (`0x50` EEPROM: `CIENA-XGI XCVR-B00CRJ`; `0x56` copper SFP internal PHY MDIO-over-I2C) |
+| `i2c-2` | (empty) | Unused / unpopulated |
 | `i2c-3` | `0x50`, `0x56` | **WAN1 SFP cage** (`0x50` EEPROM: `CIENA-XGI XCVR-B00CRJ`; `0x56` copper SFP internal PHY MDIO-over-I2C) |
 
 ### WAN1 SFP / `RTL8211FS` Combo-PHY Root Causes & Fixes (Verified Live)
@@ -125,6 +126,12 @@ Testing two `CIENA-XGI XCVR-B00CRJ` 1000BASE-T RJ45 SFPs in **WAN1** (`eth2`, `f
      - Ping (50 pkts warm / 20 pkts cold boot, zero manual MDIO writes): **`0%` packet loss**, `0.312 ms` avg RTT (warm) / `0.348 ms` avg RTT (cold).
      - Single-stream Python TCP (100 MiB): **`733.7 Mbps` RX** (`751.6 Mbps` host TX, `1.143s`), **`816.7 Mbps` TX** (`798.6 Mbps` host RX, `1.027s`).
      - `ip -s link show eth2`: RX `102,958` pkts (`0` err / `0` drop / `0` missed), TX `92,114` pkts (`0` err / `0` drop).
+   - **WAN2 (`eth3`, `fc000:04`, `CIENA-XGI XCVR-B00CRJ` RJ45 SFP, cold boot, zero manual tweaks):**
+     - `dmesg`: `configuring for phy/rgmii-id link mode`, `Link is Up - 1Gbps/Full - flow control rx/tx`, **`0` `Err FD status`**.
+     - `ethtool eth3`: `Supported ports: [ TP MII FIBRE ]`, `1000baseT/Full` + `1000baseX/Full`, `Link partner advertised: 1000baseX/Full`, **`Speed: 1000Mb/s`, `Duplex: Full`, `Auto-negotiation: on`, `Port: FIBRE`, `Link detected: yes`**.
+     - Ping (30 pkts): **`0%` packet loss**, **`0.331 ms` avg RTT** (`0.275–0.777 ms`).
+     - Single-stream Python TCP (100 MiB): **`858.2 Mbps` RX** (`876.8 Mbps` host TX, `0.977s`), **`920.1 Mbps` TX** (`0.912s`, near wire speed).
+     - `ip -s link show eth3`: RX `88,971` pkts (`0` err / `0` drop / `0` missed), TX `86,245` pkts (`0` err / `0` drop).
 
 - Internal PCS PHY `0x01ae1000:00` reports `0x0083e400` (`fsl,lynx-pcs`).
 - `ethernet@f0000` (10GEC1 on LS1043A-RDB) does not exist on NSE 3000 and is `status = "disabled"` in `fsl-ls1043a-nse3000.dts`.
@@ -180,12 +187,31 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 
 ---
 
-## 6. Open Items / Next Steps
+## 6. Hardware Acceleration & Log Audit (Verified Live on `6.18.68-1-vyos-rtl`)
+
+| Engine / Feature | Status | Measured Evidence |
+| :--- | :--- | :--- |
+| **Systemd health** | **PASS** | `0 loaded units listed.` (`systemctl --failed`) |
+| **Kernel error log** | **PASS (1 benign)** | Only `dmesg -l err` entry is unused offline port `fsl-fman-port 1a86000.port: fman_port_probe: incorrect qman-channel-id` (`fman0_oh_0x6` in `qoriq-fman3-0.dtsi`; zero effect on the 6 mEMACs) |
+| **NXP CAAM SEC Era 8** | **PASS** | `1700000.crypto`: 3 job rings + `caam-qi` + PKC + RNG4 SH0/SH1; **`127` hardware algorithms** in `/proc/crypto`; `1710000.jr` IRQ fired (`22`); `/dev/hwrng` active (`rng-caam`) *(note: `AF_ALG` socket API is disabled in VyOS kernel config; kernel IPsec/XFRM uses CAAM directly)* |
+| **ARMv8 Crypto Extensions** | **PASS** | `OPENSSL_armcap=0xbd` (`aes pmull sha1 sha2 crc32`); single-core @ 1.0 GHz: **`AES-256-GCM` = `439 MB/s` (`3.5 Gbps`)**, **`AES-128-CBC` = `897 MB/s` (`7.2 Gbps`)** |
+| **DPAA1 FMan/QMan/BMan** | **PASS** | 4/4 BMan & QMan portals active; balanced per-CPU QMan IRQs (`11500 / 8919 / 16826 / 9428`); **`0` `bman-err`/`qman-err`/`fman-err` IRQs**; `fman_pcd: ready (84 KiB MURAM)` with ucode `106.4.18` |
+| **NIC Offloads** | **PASS** | `rx-checksumming: on [fixed]`, `tx-checksumming: on` (IPv4+IPv6); `scatter-gather` + `GRO` toggle ON via `ethtool -K` (default off at boot); 4-queue `mq` + `fq_codel` on all 6 ports |
+| **DMA Engines** | **PASS** | `qDMA` (`8380000.dma-controller`, 8 ch, IRQ 71/72) + `eDMA` (`2c00000.dma-controller`, 32 ch, IRQ 18) |
+| **eMMC Storage** | **PASS** | `DG4008` 8-bit **HS200 @ 200 MHz, 1.80 V** |
+| **CPUfreq & Thermals** | **PASS** | `qoriq_cpufreq` (`conservative`, `500/600/1000/1200 MHz`); 5/5 zones `54–56 °C` idle |
+| **VPP** | **Installed** | `/usr/bin/vpp` and `/usr/bin/vppctl` present |
+
+---
+
+## 7. Open Items / Next Steps
 
 - [x] **6-port physical cable sweep:** All 6/6 RJ45 ports (`WAN1` `e4000`, `WAN2` `e6000`, `LAN0` `e0000`, `LAN1` `e2000`, `LAN2` `e8000`, `LAN3` `ea000`) physically verified at `1000Mb/s Full`, `0%` packet loss (`0.173–0.208 ms` avg RTT).
-- [x] **WAN1 RJ45 SFP fix & verification:** Fixed `RTL8211FS` 1000BASE-X combo-PHY bug (`185-realtek-rtl8211fs-1000basex-combo.patch`) and stock U-Boot `rgmii-txid` rewrite (`phy-mode = "rgmii-id"` in `fsl-ls1043a-nse3000.dts`); cold-boot verified on `WAN1` (`eth2`) at `1000Mb/s Full`, `Port: FIBRE`, `0` `Err FD status`, `733.7 Mbps` RX / `816.7 Mbps` TX TCP.
-- [ ] **WAN2 SFP & optical SFP check (optional):** Confirm which I2C bus (`i2c-1` or `i2c-2`) hosts `WAN2`'s SFP cage and optionally test an optical `1000BASE-SX/LX` SFP module.
-- [ ] **Pure-VyOS eMMC option (optional):** Once validated, optionally repurpose `mmcblk0p1` + `mmcblk0p3` for A/B VyOS or larger root storage (keeping raw `0..64 MiB` bootloader/FMan/factory TLV untouched).
+- [x] **WAN1 & WAN2 RJ45 SFP fix & verification:** Fixed `RTL8211FS` 1000BASE-X combo-PHY bug (`185-realtek-rtl8211fs-1000basex-combo.patch`) and stock U-Boot `rgmii-txid` rewrite (`phy-mode = "rgmii-id"` in `fsl-ls1043a-nse3000.dts`); cold-boot verified on both `WAN1` (`i2c-3`, `eth2`, `733.7/816.7 Mbps`) and `WAN2` (`i2c-1`, `eth3`, `858.2/920.1 Mbps`) at `1000Mb/s Full`, `Port: FIBRE`, `0` `Err FD status`.
+- [x] **Hardware acceleration & log audit:** Verified CAAM Era 8 (`127` algos, `rng-caam`), ARMv8 CE (`439 MB/s` GCM / `897 MB/s` CBC), DPAA1 FMan/QMan/BMan, `qDMA`/`eDMA`, eMMC HS200, CPUfreq, thermals, and `0` failed systemd units.
+- [ ] **Pure-VyOS eMMC conversion:** Repurpose `mmcblk0p1` + `mmcblk0p3` (dual A/B VyOS ~3.6 GiB each or single ~7.2 GiB root) while keeping raw `0..64 MiB` bootloader/FMan/factory TLV untouched.
+- [ ] **Disable unused `fman0_oh_0x6` (`port@86000`)** in `fsl-ls1043a-nse3000.dts` to silence the sole benign kernel error line.
+- [ ] **Optical SFP check (optional):** Optionally test a `1000BASE-SX/LX` optical SFP module.
 - [ ] **Guard `vyos-1x-029-arm64-hw-info.patch`** so non-Mono boards don't display `Hardware vendor: Mono`.
 - [ ] **Guard DWC3 patch `4006`** on `of_machine_is_compatible("fsl,ls1046a")` (or confirm quirks benefit LS1043A too).
 - [ ] **CI integration:** Wire `BOARD=ls1043a` into `bin/ci-*.sh` to produce native NSE 3000 artifacts (without `fdo.ko`, with `fsl-ls1043a-nse3000.dtb`, `fw_env.config`, `vyos-boot-confirm-ls1043a`).
