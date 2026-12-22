@@ -30,9 +30,9 @@ Board layer artifacts live under [`boards/ls1043a/`](../boards/ls1043a/).
 | Region / Partition | Offset / Start Sector | Size | Role |
 | :--- | :--- | :--- | :--- |
 | Raw firmware | `0x0..0x3ffffff` (0..64 MiB) | `64 MiB` | MBR, BL2/PBL, FIP (`0x100000`), env (`0x500000`), FMan (`0x900000`), QE (`0x940000`), factory TLV (`0x3f00000` / 63 MiB) |
-| `mmcblk0p1` | `131072` (64 MiB) | `2.0 GiB` | Stock Cambium OS Root A (`1.0-r35`, kept untouched as permanent rescue) |
-| `mmcblk0p2` | `4325376` (2112 MiB) | `2.0 GiB` | **VyOS Frontier persistent root** (labeled `persistence`, stock ext4 kept) |
-| `mmcblk0p3` | `8519680` (4160 MiB) | `3.22 GiB` | Stock Cambium `/mnt/flash` (kept untouched) |
+| `mmcblk0p1` | `131072` (64 MiB) | `2.0 GiB` | **VyOS Slot A** (`vyos-slot-a`, backup/rollback slot; U-Boot `bootlimit=3` auto-rolls back here) |
+| `mmcblk0p2` | `4325376` (2112 MiB) | `2.0 GiB` | **VyOS Slot B** (`persistence`, primary active slot) |
+| `mmcblk0p3` | `8519680` (4160 MiB) | `3.22 GiB` | **VyOS Data** (`vyos-data`, auto-mounted at `/mnt/data` on both slots via `mnt-data.mount`) |
 | `mmcblk0boot0` / `boot1` | — | `4 MiB` each | All zeros (blank) |
 
 ---
@@ -192,7 +192,7 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 | Engine / Feature | Status | Measured Evidence |
 | :--- | :--- | :--- |
 | **Systemd health** | **PASS** | `0 loaded units listed.` (`systemctl --failed`) |
-| **Kernel error log** | **PASS (1 benign)** | Only `dmesg -l err` entry is unused offline port `fsl-fman-port 1a86000.port: fman_port_probe: incorrect qman-channel-id` (`fman0_oh_0x6` in `qoriq-fman3-0.dtsi`; zero effect on the 6 mEMACs) |
+| **Kernel error log** | **PASS (0 errors)** | `dmesg -l err,crit,alert,emerg` is **empty** on both Slot A and Slot B after disabling unused offline port `port@86000` (`fman0_oh_0x6`) in `fsl-ls1043a-nse3000.dts` |
 | **NXP CAAM SEC Era 8** | **PASS** | `1700000.crypto`: 3 job rings + `caam-qi` + PKC + RNG4 SH0/SH1; **`127` hardware algorithms** in `/proc/crypto`; `1710000.jr` IRQ fired (`22`); `/dev/hwrng` active (`rng-caam`) *(note: `AF_ALG` socket API is disabled in VyOS kernel config; kernel IPsec/XFRM uses CAAM directly)* |
 | **ARMv8 Crypto Extensions** | **PASS** | `OPENSSL_armcap=0xbd` (`aes pmull sha1 sha2 crc32`); single-core @ 1.0 GHz: **`AES-256-GCM` = `439 MB/s` (`3.5 Gbps`)**, **`AES-128-CBC` = `897 MB/s` (`7.2 Gbps`)** |
 | **DPAA1 FMan/QMan/BMan** | **PASS** | 4/4 BMan & QMan portals active; balanced per-CPU QMan IRQs (`11500 / 8919 / 16826 / 9428`); **`0` `bman-err`/`qman-err`/`fman-err` IRQs**; `fman_pcd: ready (84 KiB MURAM)` with ucode `106.4.18` |
@@ -209,8 +209,8 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 - [x] **6-port physical cable sweep:** All 6/6 RJ45 ports (`WAN1` `e4000`, `WAN2` `e6000`, `LAN0` `e0000`, `LAN1` `e2000`, `LAN2` `e8000`, `LAN3` `ea000`) physically verified at `1000Mb/s Full`, `0%` packet loss (`0.173–0.208 ms` avg RTT).
 - [x] **WAN1 & WAN2 RJ45 SFP fix & verification:** Fixed `RTL8211FS` 1000BASE-X combo-PHY bug (`185-realtek-rtl8211fs-1000basex-combo.patch`) and stock U-Boot `rgmii-txid` rewrite (`phy-mode = "rgmii-id"` in `fsl-ls1043a-nse3000.dts`); cold-boot verified on both `WAN1` (`i2c-3`, `eth2`, `733.7/816.7 Mbps`) and `WAN2` (`i2c-1`, `eth3`, `858.2/920.1 Mbps`) at `1000Mb/s Full`, `Port: FIBRE`, `0` `Err FD status`.
 - [x] **Hardware acceleration & log audit:** Verified CAAM Era 8 (`127` algos, `rng-caam`), ARMv8 CE (`439 MB/s` GCM / `897 MB/s` CBC), DPAA1 FMan/QMan/BMan, `qDMA`/`eDMA`, eMMC HS200, CPUfreq, thermals, and `0` failed systemd units.
-- [ ] **Pure-VyOS eMMC conversion:** Repurpose `mmcblk0p1` + `mmcblk0p3` (dual A/B VyOS ~3.6 GiB each or single ~7.2 GiB root) while keeping raw `0..64 MiB` bootloader/FMan/factory TLV untouched.
-- [ ] **Disable unused `fman0_oh_0x6` (`port@86000`)** in `fsl-ls1043a-nse3000.dts` to silence the sole benign kernel error line.
+- [x] **Pure-VyOS Dual A/B eMMC conversion:** Converted `mmcblk0p1` → `vyos-slot-a` (`2.0 GiB` backup/rollback), `mmcblk0p2` → `persistence` (`2.0 GiB` active), and `mmcblk0p3` → `vyos-data` (`3.22 GiB` at `/mnt/data`, `3.1G` free) with unified `boards/ls1043a/boot/boot.cmd` using `persistence-label=`; raw `0..64 MiB` bootloader/FMan/factory TLV untouched. Cold-boot verified on **both Slot A and Slot B** (`0` failed systemd units, **`0` kernel errors**, `eth3` SFP `1000Mb/s Full` `Port: FIBRE` on Slot A, `/mnt/data` mounted on both).
+- [x] **Disable unused `fman0_oh_0x6` (`port@86000`)** in `fsl-ls1043a-nse3000.dts` — `dmesg -l err,crit,alert,emerg` is now completely empty.
 - [ ] **Optical SFP check (optional):** Optionally test a `1000BASE-SX/LX` optical SFP module.
 - [ ] **Guard `vyos-1x-029-arm64-hw-info.patch`** so non-Mono boards don't display `Hardware vendor: Mono`.
 - [ ] **Guard DWC3 patch `4006`** on `of_machine_is_compatible("fsl,ls1046a")` (or confirm quirks benefit LS1043A too).

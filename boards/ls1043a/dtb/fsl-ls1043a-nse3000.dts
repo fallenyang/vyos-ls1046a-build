@@ -129,6 +129,11 @@
 		status = "disabled";
 	};
 
+	/* Unused offline host-command port (lacks valid qman-channel-id on LS1043A) */
+	port@86000 {
+		status = "disabled";
+	};
+
 	mdio@fc000 {
 		rgmii_phy2: ethernet-phy@4 {
 			reg = <0x4>;
