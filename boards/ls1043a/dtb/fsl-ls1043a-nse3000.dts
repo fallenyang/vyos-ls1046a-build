@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Device Tree for Cambium NSE 3000 (NXP QorIQ LS1043AE Rev1.1)
+ * Mainline Linux 6.18 bindings (usable by VyOS Frontier and OpenWrt).
+ *
+ * Verified against live NSE 3000 (1.0-r35) hardware inventory and stock DTB:
+ *   - 4x Cortex-A53 @ 1.2 GHz, 4 GB DDR4 (U-Boot fixes up /memory)
+ *   - 8 GB eMMC (DG4008) on esdhc@1560000: 8-bit HS200, big-endian, dma-coherent
+ *   - No QSPI NOR, no NAND, no IFC flash
+ *   - 6x 1G FMan v3L mEMACs (ucode 106.4.18 @ eMMC 0x900000):
+ *       e4000 / e6000: rgmii-id, mdio@fc000 PHYs 0x6 / 0x4 (Realtek RTL8211F 0x001cc916)
+ *       e0000 / e2000 / e8000 / ea000: qsgmii, mdio@fd000 PHYs 0x8..0xb (Realtek 0x001cc942)
+ *       f0000: disabled
+ *   - 2x USB 3.0 DWC3 host controllers (usb0@2f00000, usb1@3000000)
+ *   - 4x I2C controllers (i2c0..3), DUART0/1 (ttyS0 @ 0x21c0500)
+ */
+
+/dts-v1/;
+#include "fsl-ls1043a.dtsi"
+
+/ {
+	model = "Cambium NSE 3000 (LS1043A)";
+	compatible = "cambium,nse3000", "fsl,ls1043a-rdb", "fsl,ls1043a";
+
+	aliases {
+		serial0 = &duart0;
+		serial1 = &duart1;
+		serial2 = &duart2;
+		serial3 = &duart3;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	reserved-memory {
+		ramoops@b0000000 {
+			compatible = "ramoops";
+			reg = <0x0 0xb0000000 0x0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			ftrace-size = <0x0>;
+			pmsg-size = <0x20000>;
+			ecc-size = <0>;
+		};
+	};
+};
+
+&esdhc {
+	status = "okay";
+	big-endian;
+	bus-width = <8>;
+	mmc-hs200-1_8v;
+	dma-coherent;
+};
+
+&duart0 {
+	status = "okay";
+};
+
+&duart1 {
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&i2c1 {
+	status = "okay";
+};
+
+&i2c2 {
+	status = "okay";
+};
+
+&i2c3 {
+	status = "okay";
+};
+
+&usb0 {
+	status = "okay";
+};
+
+&usb1 {
+	status = "okay";
+};
+
+#include "fsl-ls1043-post.dtsi"
+
+&fman0 {
+	ethernet@e0000 {
+		phy-handle = <&qsgmii_phy1>;
+		phy-connection-type = "qsgmii";
+	};
+
+	ethernet@e2000 {
+		phy-handle = <&qsgmii_phy2>;
+		phy-connection-type = "qsgmii";
+	};
+
+	ethernet@e4000 {
+		phy-handle = <&rgmii_phy1>;
+		phy-connection-type = "rgmii-id";
+	};
+
+	ethernet@e6000 {
+		phy-handle = <&rgmii_phy2>;
+		phy-connection-type = "rgmii-id";
+	};
+
+	ethernet@e8000 {
+		phy-handle = <&qsgmii_phy3>;
+		phy-connection-type = "qsgmii";
+	};
+
+	ethernet@ea000 {
+		phy-handle = <&qsgmii_phy4>;
+		phy-connection-type = "qsgmii";
+	};
+
+	ethernet@f0000 {
+		status = "disabled";
+	};
+
+	mdio@fc000 {
+		rgmii_phy2: ethernet-phy@4 {
+			reg = <0x4>;
+		};
+
+		rgmii_phy1: ethernet-phy@6 {
+			reg = <0x6>;
+		};
+	};
+
+	mdio@fd000 {
+		qsgmii_phy1: ethernet-phy@8 {
+			reg = <0x8>;
+		};
+
+		qsgmii_phy2: ethernet-phy@9 {
+			reg = <0x9>;
+		};
+
+		qsgmii_phy3: ethernet-phy@a {
+			reg = <0xa>;
+		};
+
+		qsgmii_phy4: ethernet-phy@b {
+			reg = <0xb>;
+		};
+	};
+};

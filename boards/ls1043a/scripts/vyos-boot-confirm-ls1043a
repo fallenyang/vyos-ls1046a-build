@@ -1,0 +1,58 @@
+#!/bin/bash
+# vyos-boot-confirm-ls1043a — Clear U-Boot A/B trial counter after healthy boot
+# on Cambium NSE 3000 (NXP LS1043A).
+#
+# Stock Cambium U-Boot 2018.09.3 implements built-in bootcount/bootlimit
+# rollback in bootdelay_process (@ 0x8201e4c0): when upgrade_available=1 and
+# bootcount reaches bootlimit (3), U-Boot flips mmc_active_root back to 1
+# (stock Cambium OS on mmcblk0p1) and saves the environment.
+#
+# Zero eMMC env writes occur on normal boots when upgrade_available is not 1.
+
+set -u
+
+FW_ENV_CONFIG="/etc/fw_env.config"
+COMPAT="/proc/device-tree/compatible"
+
+if [ ! -f "$COMPAT" ] || ! tr '\0' '\n' < "$COMPAT" | grep -qE 'cambium,nse3000|fsl,ls1043a'; then
+    exit 0
+fi
+
+# Wait up to 120s for VyOS config commit and a login path.
+waited=0
+while [ "$waited" -lt 120 ]; do
+    if [ -f /tmp/vyos-config-status ] && \
+       (systemctl is-active --quiet serial-getty@ttyS0.service 2>/dev/null || \
+        systemctl is-active --quiet ssh.service 2>/dev/null || \
+        systemctl is-active --quiet sshd.service 2>/dev/null); then
+        break
+    fi
+    sleep 2
+    waited=$((waited + 2))
+done
+
+if [ ! -f /tmp/vyos-config-status ]; then
+    logger -t vyos-boot-confirm-ls1043a -p daemon.warn \
+        "VyOS config commit did not finish within 120s; leaving U-Boot trial counter armed"
+    exit 1
+fi
+
+if ! command -v fw_printenv >/dev/null 2>&1 || \
+   ! command -v fw_setenv >/dev/null 2>&1 || \
+   [ ! -f "$FW_ENV_CONFIG" ]; then
+    exit 0
+fi
+
+cur_upg=$(fw_printenv -n upgrade_available 2>/dev/null || true)
+cur_cnt=$(fw_printenv -n bootcount 2>/dev/null || true)
+
+if [ "${cur_upg}" = "1" ] || { [ -n "${cur_cnt}" ] && [ "${cur_cnt}" != "0" ]; }; then
+    if fw_setenv upgrade_available 0 && fw_setenv bootcount 0; then
+        logger -t vyos-boot-confirm-ls1043a -p daemon.notice \
+            "Confirmed healthy VyOS boot on NSE 3000 (cleared upgrade_available=${cur_upg}, bootcount=${cur_cnt})"
+    else
+        logger -t vyos-boot-confirm-ls1043a -p daemon.err \
+            "Failed to clear U-Boot trial counter via fw_setenv"
+        exit 1
+    fi
+fi
