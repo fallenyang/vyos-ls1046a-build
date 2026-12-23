@@ -1,0 +1,27 @@
+--- a/python/vyos/qos/trafficshaper.py
++++ b/python/vyos/qos/trafficshaper.py
+@@ -191,6 +191,10 @@
+         classes = config.get('class', {})
+         default_cfg = config.get('default', {})
+ 
++        # Ensure hw-tc-offload is enabled before installing a QMan CEETM
++        # HTB-offload qdisc; DPAA1 netdevs default hw-tc-offload to off.
++        self._cmdl(['ethtool', '-K', self._interface, 'hw-tc-offload', 'on'])
++
+         if not classes:
+             def_rate = self._resolve_rate(default_cfg.get('bandwidth', config['bandwidth']),
+                                           config['bandwidth'])
+--- a/python/vyos/ifconfig/ethernet.py
++++ b/python/vyos/ifconfig/ethernet.py
+@@ -510,6 +510,12 @@
+                 or dict_search('offload.ipv4', config) is not None
+                 or dict_search('offload.ipv6', config) is not None
+             )
++            if not need_hw_tc:
++                qdiscs, _ = self._popen(f'tc qdisc show dev {ifname} 2>/dev/null')
++                if any('qdisc htb ' in ln and 'offload' in ln
++                       for ln in (qdiscs or '').splitlines()):
++                    need_hw_tc = True
+             if not need_hw_tc:
+                 for hook in ('egress', 'ingress', 'parent ffff:'):
+                     out, _ = self._popen(f'tc filter show dev {ifname} {hook} 2>/dev/null')

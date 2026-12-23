@@ -254,14 +254,14 @@ flow_del() {
 }
 
 # ---------------------------------------------------------------------------
-# Guard: LS1046A only
+# Guard: LS1046A / LS1043A (FMan v3H + ucode 210.x)
 # ---------------------------------------------------------------------------
-if ! grep -q "fsl,ls1046a" /proc/device-tree/compatible 2>/dev/null; then
+if ! grep -qE "fsl,ls1046a|fsl,ls1043a" /proc/device-tree/compatible 2>/dev/null; then
     if [ "$VERB" = "disengage" ] || { [ "$VERB" = "family" ] && [ "${1:-0}" = "0" ]; }; then
-        info "not an LS1046A board; nothing to disengage"
+        info "not an LS1046A/LS1043A board; nothing to disengage"
         exit 0
     fi
-    die "not an LS1046A board — refusing to operate"
+    die "not an LS1046A/LS1043A board — refusing to operate"
 fi
 
 case "$VERB" in

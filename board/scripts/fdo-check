@@ -72,8 +72,16 @@ vp = Path("/sys/module/fdo/version")
 if vp.is_file():
     ver = vp.read_text(encoding="utf-8").strip()
 
+compat_text = ""
+compat_path = Path("/proc/device-tree/compatible")
+if compat_path.is_file():
+    compat_text = compat_path.read_bytes().decode("utf-8", errors="replace")
+is_ls1043a = "fsl,ls1043a" in compat_text
+board_id = "ls1043a" if is_ls1043a else "ls1046a"
+port_names = ("eth0", "eth1", "eth2", "eth3", "eth4", "eth5") if is_ls1043a else ("eth0", "eth1", "eth2", "eth3", "eth4")
+
 ports = []
-for dev in ("eth0", "eth1", "eth2", "eth3", "eth4"):
+for dev in port_names:
     if not Path(f"/sys/class/net/{dev}").is_dir():
         continue
     fams = []
@@ -91,7 +99,7 @@ for dev in ("eth0", "eth1", "eth2", "eth3", "eth4"):
     ))
 
 doc = fc.build_capability_document(
-    board_id="ls1046a",
+    board_id=board_id,
     backend_id="fdo-dpaa1",
     driver="fdo",
     version=ver,
@@ -134,10 +142,21 @@ TMPDIR_CHECK=$(mktemp -d /tmp/fdo-check.XXXXXX 2>/dev/null || echo /tmp/fdo-chec
 mkdir -p "$TMPDIR_CHECK" 2>/dev/null || true
 trap 'rm -rf "$TMPDIR_CHECK"' EXIT HUP INT TERM
 
-if [ ! -r /proc/device-tree/compatible ] \
-   || ! tr '\0' '\n' < /proc/device-tree/compatible | grep -q '^fsl,ls1046a$'; then
-    echo 'fdo-check: not an LS1046A board' >&2
+IS_LS1043A=0
+if [ ! -r /proc/device-tree/compatible ]; then
+    echo 'fdo-check: not an LS1046A/LS1043A board' >&2
     exit 2
+elif tr '\0' '\n' < /proc/device-tree/compatible | grep -q '^fsl,ls1043a$'; then
+    IS_LS1043A=1
+elif ! tr '\0' '\n' < /proc/device-tree/compatible | grep -q '^fsl,ls1046a$'; then
+    echo 'fdo-check: not an LS1046A/LS1043A board' >&2
+    exit 2
+fi
+
+if [ "$IS_LS1043A" -eq 1 ]; then
+    BOARD_PORTS=(eth0 eth1 eth2 eth3 eth4 eth5)
+else
+    BOARD_PORTS=(eth0 eth1 eth2 eth3 eth4)
 fi
 
 IS_ROOT=0
@@ -151,10 +170,14 @@ if [ "$IS_ROOT" -eq 0 ]; then
     note 'run with sudo for YNL, nftables, kallsyms and kernel-journal checks'
 fi
 
-KLOG=''
+# Combine dmesg (captures early-boot messages before systemd-journald starts
+# on live-boot) with journalctl (retains events after ring-buffer wrap).
+KLOG_DMESG=$(dmesg 2>/dev/null | sed -E 's/^\[[^]]+\] //' || true)
+KLOG_JRNL=''
 if command -v journalctl >/dev/null 2>&1; then
-    KLOG=$(journalctl -b -k -o cat --no-pager 2>/dev/null || true)
+    KLOG_JRNL=$(journalctl -b -k -o cat --no-pager 2>/dev/null || true)
 fi
+KLOG=$(printf '%s\n%s\n' "$KLOG_DMESG" "$KLOG_JRNL")
 
 # shellcheck disable=SC2034
 CONFIG_CMDS=''
@@ -176,7 +199,7 @@ fi
 # either family is enabled. Enumerate all five DPAA netdevs; do not hard-code
 # the eth3/eth4 pair (five-port breadth).
 FDO_PORTS=()
-for dev in eth0 eth1 eth2 eth3 eth4; do
+for dev in "${BOARD_PORTS[@]}"; do
     if echo "$config_command_output" \
         | grep -qE "^set interfaces ethernet ${dev} offload (ipv4|ipv6)$"; then
         FDO_PORTS+=("$dev")
@@ -191,15 +214,15 @@ model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo '?')
 record_ok "board: $model"
 
 DPAA_PORTS=()
-for dev in eth0 eth1 eth2 eth3 eth4; do
+for dev in "${BOARD_PORTS[@]}"; do
     if [ -d "/sys/class/net/$dev" ] \
        && find -L "/sys/class/net/$dev/device" -maxdepth 0 -type d 2>/dev/null \
           | grep -q .; then
         DPAA_PORTS+=("$dev")
     fi
 done
-if [ "${#DPAA_PORTS[@]}" -eq 5 ]; then
-    record_ok 'DPAA1 netdevs present: eth0 eth1 eth2 eth3 eth4'
+if [ "${#DPAA_PORTS[@]}" -eq "${#BOARD_PORTS[@]}" ]; then
+    record_ok "DPAA1 netdevs present: ${BOARD_PORTS[*]}"
 else
     record_fail "missing DPAA1 netdev(s); found: ${DPAA_PORTS[*]:-(none)}"
 fi
@@ -465,15 +488,27 @@ else
 fi
 
 for dev in "${FDO_PORTS[@]}"; do
-    # Physical ingress FMan hwport IDs; must match vyos-1x-031 set_fdo_offload().
-    case "$dev" in
-        eth0) port_hex=0x0c ;;
-        eth1) port_hex=0x0d ;;
-        eth2) port_hex=0x09 ;;
-        eth3) port_hex=0x10 ;;
-        eth4) port_hex=0x11 ;;
-        *)    port_hex='' ;;
-    esac
+    # Physical ingress FMan hwport IDs; must match vyos-1x set_fdo_offload().
+    if [ "$IS_LS1043A" -eq 1 ]; then
+        case "$dev" in
+            eth0) port_hex=0x08 ;;
+            eth1) port_hex=0x09 ;;
+            eth2) port_hex=0x0a ;;
+            eth3) port_hex=0x0b ;;
+            eth4) port_hex=0x0c ;;
+            eth5) port_hex=0x0d ;;
+            *)    port_hex='' ;;
+        esac
+    else
+        case "$dev" in
+            eth0) port_hex=0x0c ;;
+            eth1) port_hex=0x0d ;;
+            eth2) port_hex=0x09 ;;
+            eth3) port_hex=0x10 ;;
+            eth4) port_hex=0x11 ;;
+            *)    port_hex='' ;;
+        esac
+    fi
     if [ -z "$port_hex" ]; then
         record_fail "$dev is not a supported FDO transit port"
         continue

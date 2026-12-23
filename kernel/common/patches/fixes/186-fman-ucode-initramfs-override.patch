@@ -1,0 +1,460 @@
+diff --git a/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c
+index a81705de6..390961127 100644
+--- a/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c
++++ b/drivers/net/ethernet/freescale/dpaa/dpaa_fman_caps.c
+@@ -114,10 +114,18 @@ static u32 dpaa_fman_caps_from_id(const char *id, size_t id_len)
+ static u32 dpaa_fman_caps_probe_dt(void)
+ {
+ 	struct device_node *fman_np, *fw_np;
++	const char *loaded_id;
+ 	const u8 *fw;
+ 	int fw_len;
+ 	u32 caps;
+ 
++	/* Prefer the microcode ID actually uploaded into FMan IRAM (handles
++	 * initramfs firmware overrides when U-Boot injected an older ucode).
++	 */
++	loaded_id = fman_get_loaded_ucode_id();
++	if (loaded_id)
++		return dpaa_fman_caps_from_id(loaded_id, strlen(loaded_id));
++
+ 	fman_np = of_find_compatible_node(NULL, NULL, "fsl,fman");
+ 	if (!fman_np)
+ 		return 0;
+diff --git a/drivers/net/ethernet/freescale/fman/fman.c b/drivers/net/ethernet/freescale/fman/fman.c
+index 005928250..a5db15e48 100644
+--- a/drivers/net/ethernet/freescale/fman/fman.c
++++ b/drivers/net/ethernet/freescale/fman/fman.c
+@@ -17,6 +17,7 @@
+ #include <linux/of_irq.h>
+ #include <linux/interrupt.h>
+ #include <linux/libfdt_env.h>
++#include <linux/firmware.h>
+ 
+ #include "fman.h"
+ #include "fman_muram.h"
+@@ -560,8 +561,12 @@ static irqreturn_t fman_bus_error(struct fman *fman, u8 __maybe_unused port_id,
+ 				  u8 __maybe_unused tnum,
+ 				  u16 __maybe_unused liodn)
+ {
+-	dev_dbg(fman->dev, "%s: FMan[%d] bus error: port_id[%d]\n",
+-		__func__, fman->state->fm_id, port_id);
++	/* F-256: was dev_dbg -- a DMA bus error wedges the issuing task and
++	 * was silent in production (churn stall #3). */
++	dev_err_ratelimited(fman->dev,
++			    "FMan[%d] DMA bus error: addr 0x%010llx port_id %u tnum %u liodn %u (F-256)\n",
++			    fman->state->fm_id, (unsigned long long)addr,
++			    port_id, tnum, liodn);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1446,7 +1451,24 @@ static int clear_iram(struct fman *fman)
+ #define QE_FW_UC_CODE_OFF	108	/* __be32 code byte offset in blob */
+ #define QE_FW_UC_MAJOR_OFF	112	/* u8 major, minor, revision */
+ 
+-/* Upload the FMan controller (FM_CTL) microcode from the DTB into IRAM.
++/* Optional initramfs/firmware override for boards whose bootloader only
++ * injects an older FMan ucode (e.g. 106.4.18 on Cambium NSE 3000).
++ * Falls back silently to the DT fman-firmware node when absent.
++ */
++static char *fsl_fm_ucode_fw = "fsl_fman_ucode_210_10_1.bin";
++module_param(fsl_fm_ucode_fw, charp, 0444);
++MODULE_PARM_DESC(fsl_fm_ucode_fw,
++		 "Optional /lib/firmware QEF microcode blob overriding DT fman-firmware");
++
++static char fman_loaded_ucode_id[64];
++
++const char *fman_get_loaded_ucode_id(void)
++{
++	return fman_loaded_ucode_id[0] ? fman_loaded_ucode_id : NULL;
++}
++EXPORT_SYMBOL_GPL(fman_get_loaded_ucode_id);
++
++/* Upload the FMan controller (FM_CTL) microcode into IRAM.
+  *
+  * clear_iram() wipes the image U-Boot pre-loads into IRAM, and mainline
+  * never reloads one, so the FM_CTL controllers run with empty IRAM
+@@ -1468,35 +1490,49 @@ static int clear_iram(struct fman *fman)
+ static int load_fman_ctrl_code(struct fman *fman)
+ {
+ 	struct fman_iram_regs __iomem *iram;
++	const struct firmware *fw = NULL;
+ 	struct device_node *fw_node;
+-	const u8 *blob, *ucode;
++	const u8 *blob = NULL, *ucode;
+ 	const __be32 *code;
++	const char *src = "DT";
+ 	u32 wcount, code_off, iram_off, size;
+-	int blob_len, i, count, pad_words;
++	int blob_len = 0, i, count, pad_words;
++	int ret = 0;
++
++	if (fsl_fm_ucode_fw && fsl_fm_ucode_fw[0]) {
++		if (firmware_request_nowarn(&fw, fsl_fm_ucode_fw, fman->dev) == 0) {
++			blob = fw->data;
++			blob_len = (int)fw->size;
++			src = "firmware";
++		}
++	}
+ 
+-	fw_node = of_get_child_by_name(fman->dev->of_node, "fman-firmware");
+-	if (!fw_node) {
+-		dev_warn(fman->dev,
+-			 "%s: no fman-firmware node in DT; FM_CTL microcode not loaded (PCD custom classification unavailable)\n",
+-			 __func__);
+-		return 0;
++	if (!blob) {
++		fw_node = of_get_child_by_name(fman->dev->of_node, "fman-firmware");
++		if (!fw_node) {
++			dev_warn(fman->dev,
++				 "%s: no fman-firmware node in DT; FM_CTL microcode not loaded (PCD custom classification unavailable)\n",
++				 __func__);
++			return 0;
++		}
++
++		blob = of_get_property(fw_node, "fsl,firmware", &blob_len);
++		of_node_put(fw_node);
+ 	}
+ 
+-	blob = of_get_property(fw_node, "fsl,firmware", &blob_len);
+-	of_node_put(fw_node);
+ 	if (!blob || blob_len < QE_FW_UCODE_OFF + QE_FW_UC_MAJOR_OFF + 4) {
+ 		dev_warn(fman->dev,
+-			 "%s: unusable fsl,firmware property (len %d); FM_CTL microcode not loaded\n",
+-			 __func__, blob ? blob_len : -1);
+-		return 0;
++			 "%s: unusable fsl,firmware (%s, len %d); FM_CTL microcode not loaded\n",
++			 __func__, src, blob ? blob_len : -1);
++		goto out_release;
+ 	}
+ 
+ 	if (blob[QE_FW_MAGIC_OFF] != 'Q' || blob[QE_FW_MAGIC_OFF + 1] != 'E' ||
+ 	    blob[QE_FW_MAGIC_OFF + 2] != 'F') {
+ 		dev_warn(fman->dev,
+-			 "%s: fsl,firmware blob has bad magic; FM_CTL microcode not loaded\n",
+-			 __func__);
+-		return 0;
++			 "%s: fsl,firmware (%s) blob has bad magic; FM_CTL microcode not loaded\n",
++			 __func__, src);
++		goto out_release;
+ 	}
+ 
+ 	ucode = blob + QE_FW_UCODE_OFF;
+@@ -1510,9 +1546,10 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 	    iram_off > fman->state->fm_iram_size ||
+ 	    size > fman->state->fm_iram_size - iram_off) {
+ 		dev_warn(fman->dev,
+-			 "%s: implausible microcode geometry (iram_off %u count %u code_off %u blob %d); FM_CTL microcode not loaded\n",
+-			 __func__, iram_off, wcount, code_off, blob_len);
+-		return 0;
++			 "%s: implausible microcode geometry (%s, iram_off %u count %u code_off %u blob %d iram_size %u); FM_CTL microcode not loaded\n",
++			 __func__, src, iram_off, wcount, code_off, blob_len,
++			 fman->state->fm_iram_size);
++		goto out_release;
+ 	}
+ 
+ 	code = (const __be32 *)(blob + code_off);
+@@ -1525,8 +1562,10 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 		udelay(1);
+ 	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
+ 		 --count);
+-	if (count == 0)
+-		return -EBUSY;
++	if (count == 0) {
++		ret = -EBUSY;
++		goto out_release;
++	}
+ 
+ 	for (i = 0; i < wcount; i++)
+ 		iowrite32be(be32_to_cpup(&code[i]), &iram->idata);
+@@ -1543,8 +1582,10 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 		udelay(1);
+ 	} while ((ioread32be(&iram->idata) != be32_to_cpup(&code[wcount - 1])) &&
+ 		 --count);
+-	if (count == 0)
+-		return -EBUSY;
++	if (count == 0) {
++		ret = -EBUSY;
++		goto out_release;
++	}
+ 
+ 	/* Full verify pass before declaring the controllers ready */
+ 	iowrite32be(IRAM_IADD_AIE | iram_off, &iram->iadd);
+@@ -1553,8 +1594,10 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 		udelay(1);
+ 	} while ((ioread32be(&iram->iadd) != (IRAM_IADD_AIE | iram_off)) &&
+ 		 --count);
+-	if (count == 0)
+-		return -EBUSY;
++	if (count == 0) {
++		ret = -EBUSY;
++		goto out_release;
++	}
+ 	for (i = 0; i < wcount; i++) {
+ 		u32 word = ioread32be(&iram->idata);
+ 
+@@ -1562,19 +1605,26 @@ static int load_fman_ctrl_code(struct fman *fman)
+ 			dev_err(fman->dev,
+ 				"%s: IRAM verify mismatch at word %d (read 0x%08x expect 0x%08x)\n",
+ 				__func__, i, word, be32_to_cpup(&code[i]));
+-			return -EIO;
++			ret = -EIO;
++			goto out_release;
+ 		}
+ 	}
+ 
+ 	iowrite32be(IRAM_READY, &iram->iready);
+ 	udelay(1000);
+ 
++	strscpy(fman_loaded_ucode_id, (const char *)(blob + QE_FW_ID_OFF),
++		min_t(size_t, sizeof(fman_loaded_ucode_id), 63));
++
+ 	dev_info(fman->dev,
+-		 "FM_CTL microcode %u.%u.%u loaded (%u words): %.62s\n",
++		 "FM_CTL microcode %u.%u.%u loaded (%u words, %s): %.62s\n",
+ 		 ucode[QE_FW_UC_MAJOR_OFF], ucode[QE_FW_UC_MAJOR_OFF + 1],
+-		 ucode[QE_FW_UC_MAJOR_OFF + 2], wcount, blob + QE_FW_ID_OFF);
++		 ucode[QE_FW_UC_MAJOR_OFF + 2], wcount, src,
++		 blob + QE_FW_ID_OFF);
+ 
+-	return 0;
++out_release:
++	release_firmware(fw);
++	return ret;
+ }
+ 
+ static u32 get_exception_flag(enum fman_exceptions exception)
+@@ -2252,8 +2302,23 @@ int fman_set_port_params(struct fman *fman,
+ 	int err;
+ 	unsigned long flags;
+ 	u8 port_id = port_params->port_id, mac_id;
++	/* F-345: snapshot accumulated resource state for clean -EAGAIN unwind */
++	u8 saved_tasks, saved_extra_tasks, saved_open_dmas, saved_extra_open_dmas;
++	u8 saved_deq;
++	u32 saved_fifo, saved_extra_fifo;
++	u32 saved_fmbm_pp, saved_fmbm_pfs, saved_fmqm_gc;
+ 
+ 	spin_lock_irqsave(&fman->spinlock, flags);
++	saved_tasks = fman->state->accumulated_num_of_tasks;
++	saved_extra_tasks = fman->state->extra_tasks_pool_size;
++	saved_deq = fman->state->accumulated_num_of_deq_tnums;
++	saved_fifo = fman->state->accumulated_fifo_size;
++	saved_extra_fifo = fman->state->extra_fifo_pool_size;
++	saved_open_dmas = fman->state->accumulated_num_of_open_dmas;
++	saved_extra_open_dmas = fman->state->extra_open_dmas_pool_size;
++	saved_fmbm_pp = ioread32be(&fman->bmi_regs->fmbm_pp[port_id - 1]);
++	saved_fmbm_pfs = ioread32be(&fman->bmi_regs->fmbm_pfs[port_id - 1]);
++	saved_fmqm_gc = ioread32be(&fman->qmi_regs->fmqm_gc);
+ 
+ 	err = set_num_of_tasks(fman, port_params->port_id,
+ 			       &port_params->num_of_tasks,
+@@ -2351,6 +2416,16 @@ int fman_set_port_params(struct fman *fman,
+ 	return 0;
+ 
+ return_err:
++	fman->state->accumulated_num_of_tasks = saved_tasks;
++	fman->state->extra_tasks_pool_size = saved_extra_tasks;
++	fman->state->accumulated_num_of_deq_tnums = saved_deq;
++	fman->state->accumulated_fifo_size = saved_fifo;
++	fman->state->extra_fifo_pool_size = saved_extra_fifo;
++	fman->state->accumulated_num_of_open_dmas = saved_open_dmas;
++	fman->state->extra_open_dmas_pool_size = saved_extra_open_dmas;
++	iowrite32be(saved_fmbm_pp, &fman->bmi_regs->fmbm_pp[port_id - 1]);
++	iowrite32be(saved_fmbm_pfs, &fman->bmi_regs->fmbm_pfs[port_id - 1]);
++	iowrite32be(saved_fmqm_gc, &fman->qmi_regs->fmqm_gc);
+ 	spin_unlock_irqrestore(&fman->spinlock, flags);
+ 	return err;
+ }
+@@ -2513,7 +2588,7 @@ EXPORT_SYMBOL(fman_get_revision);
+  */
+ u32 fman_get_qman_channel_id(struct fman *fman, u32 port_id)
+ {
+-	int i;
++	u32 i, n;
+ 
+ 	if (fman->state->rev_info.major >= 6) {
+ 		static const u32 port_ids[] = {
+@@ -2521,7 +2596,8 @@ u32 fman_get_qman_channel_id(struct fman *fman, u32 port_id)
+ 			0x2c, 0x2d, 0x2, 0x3, 0x4, 0x5, 0x7, 0x7
+ 		};
+ 
+-		for (i = 0; i < fman->state->num_of_qman_channels; i++) {
++		n = min_t(u32, fman->state->num_of_qman_channels, ARRAY_SIZE(port_ids));
++		for (i = 0; i < n; i++) {
+ 			if (port_ids[i] == port_id)
+ 				break;
+ 		}
+@@ -2531,13 +2607,14 @@ u32 fman_get_qman_channel_id(struct fman *fman, u32 port_id)
+ 			0x2, 0x3, 0x4, 0x5, 0x7, 0x7
+ 		};
+ 
+-		for (i = 0; i < fman->state->num_of_qman_channels; i++) {
++		n = min_t(u32, fman->state->num_of_qman_channels, ARRAY_SIZE(port_ids));
++		for (i = 0; i < n; i++) {
+ 			if (port_ids[i] == port_id)
+ 				break;
+ 		}
+ 	}
+ 
+-	if (i == fman->state->num_of_qman_channels)
++	if (i == n)
+ 		return 0;
+ 
+ 	return fman->state->qman_channel_base + i;
+@@ -2733,6 +2810,95 @@ void fman_set_fpm_extc(struct fman *fman, u32 val)
+ }
+ EXPORT_SYMBOL_GPL(fman_set_fpm_extc);
+ 
++/* Serialize the global INV0 request. A pending request has no provable
++ * owner; never reassert it or claim its completion as this call's barrier.
++ * Once ownership is uncertain, retain affected state until cold boot.
++ */
++int fman_fpm_extc_sync(struct fman *fman, u32 *value,
++			       unsigned int *polls)
++{
++	const u32 inv0 = 0x80000000U;
++	const unsigned int poll_max = 100000U;
++	u32 extc;
++	unsigned int i;
++	int err = 0;
++
++	if (!fman || !value || !polls)
++		return -EINVAL;
++	mutex_lock(&fman->inv0_lock);
++	*polls = 0;
++	extc = fman_get_fpm_extc(fman);
++	if (READ_ONCE(fman->inv0_faulted)) {
++		err = -ESHUTDOWN;
++		goto out;
++	}
++	if (extc & inv0) {
++		WRITE_ONCE(fman->inv0_faulted, true);
++		err = -EBUSY;
++		goto out;
++	}
++	fman_set_fpm_extc(fman, inv0);
++	for (i = 0; i < poll_max; i++) {
++		extc = fman_get_fpm_extc(fman);
++		if (!(extc & inv0))
++			break;
++		udelay(1);
++	}
++	*polls = i == poll_max ? poll_max : i + 1;
++	if (extc & inv0) {
++		WRITE_ONCE(fman->inv0_faulted, true);
++		err = -ETIMEDOUT;
++	}
++out:
++	*value = extc;
++	mutex_unlock(&fman->inv0_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(fman_fpm_extc_sync);
++
++void fman_fpm_inv0_poison(struct fman *fman)
++{
++	if (fman)
++		WRITE_ONCE(fman->inv0_faulted, true);
++}
++EXPORT_SYMBOL_GPL(fman_fpm_inv0_poison);
++
++bool fman_fpm_inv0_faulted(struct fman *fman)
++{
++	return !fman || READ_ONCE(fman->inv0_faulted);
++}
++EXPORT_SYMBOL_GPL(fman_fpm_inv0_faulted);
++
++/* F-215/F-292: RX and O/H callers hold cc_port_lock across the
++ * first-port check, register programming and transition accounting. */
++u8 fman_cc_engaged_get(struct fman *fman)
++{
++	if (!fman)
++		return 0;
++	lockdep_assert_held(&fman->cc_port_lock);
++	return fman->cc_engaged_ports;
++}
++EXPORT_SYMBOL_GPL(fman_cc_engaged_get);
++
++void fman_cc_engaged_inc(struct fman *fman)
++{
++	if (!fman)
++		return;
++	lockdep_assert_held(&fman->cc_port_lock);
++	fman->cc_engaged_ports++;
++}
++EXPORT_SYMBOL_GPL(fman_cc_engaged_inc);
++
++void fman_cc_engaged_dec(struct fman *fman)
++{
++	if (!fman)
++		return;
++	lockdep_assert_held(&fman->cc_port_lock);
++	if (fman->cc_engaged_ports)
++		fman->cc_engaged_ports--;
++}
++EXPORT_SYMBOL_GPL(fman_cc_engaged_dec);
++
+ /**
+  * fman_get_id
+  * @fman: A pointer to FMan device
+@@ -2963,6 +3129,8 @@ static struct fman *read_dts_node(struct platform_device *of_dev)
+ 	fman = kzalloc(sizeof(*fman), GFP_KERNEL);
+ 	if (!fman)
+ 		return ERR_PTR(-ENOMEM);
++	mutex_init(&fman->cc_port_lock);
++	mutex_init(&fman->inv0_lock);
+ 
+ 	fm_node = of_node_get(of_dev->dev.of_node);
+ 
+@@ -3174,6 +3342,9 @@ static struct platform_driver fman_driver = {
+ 	.driver = {
+ 		.name = "fsl-fman",
+ 		.of_match_table = fman_match,
++		/* F-278: no sysfs unbind; board config disables OF_OVERLAY
++		 * because fman_pcd_release() cannot veto live devres teardown. */
++		.suppress_bind_attrs = true,
+ 	},
+ 	.probe = fman_probe,
+ };
+diff --git a/drivers/net/ethernet/freescale/fman/fman.h b/drivers/net/ethernet/freescale/fman/fman.h
+index 20128e69a..06043e4fa 100644
+--- a/drivers/net/ethernet/freescale/fman/fman.h
++++ b/drivers/net/ethernet/freescale/fman/fman.h
+@@ -8,6 +8,7 @@
+ #define __FM_H
+ 
+ #include <linux/io.h>
++#include <linux/mutex.h>
+ #include <linux/interrupt.h>
+ #include <linux/of_irq.h>
+ 
+@@ -325,6 +326,13 @@ struct fman {
+ 	struct fman_cfg *cfg;
+ 	struct muram_info *muram;
+ 	struct fman_keygen *keygen;
++	/* F-292: serialize RX/OH CC port transitions. */
++	struct mutex cc_port_lock;
++	/* F-293: serialize and poison global INV0; timeout requires cold-boot recovery. */
++	struct mutex inv0_lock;
++	bool inv0_faulted;
++	/* Number of managed RX and O/H ports with a CC base. */
++	u8 cc_engaged_ports;
+ 	/* cam section in muram */
+ 	unsigned long cam_offset;
+ 	size_t cam_size;
+@@ -399,6 +407,15 @@ struct fman_pcd *fman_get_pcd(struct fman *fman);
+ struct device *fman_get_dev(struct fman *fman);
+ u32 fman_get_fpm_extc(struct fman *fman);
+ void fman_set_fpm_extc(struct fman *fman, u32 val);
++int fman_fpm_extc_sync(struct fman *fman, u32 *value,
++			       unsigned int *polls);
++void fman_fpm_inv0_poison(struct fman *fman);
++bool fman_fpm_inv0_faulted(struct fman *fman);
++/* F-215: per-FMan engaged-port counter accessors (gate the INV0 SYNC). */
++u8 fman_cc_engaged_get(struct fman *fman);
++void fman_cc_engaged_inc(struct fman *fman);
++void fman_cc_engaged_dec(struct fman *fman);
+ u8 fman_get_id(struct fman *fman);
++const char *fman_get_loaded_ucode_id(void);
+ 
+ #endif /* __FM_H */

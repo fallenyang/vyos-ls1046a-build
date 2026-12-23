@@ -92,8 +92,21 @@ NUM_SCHEMES = 32
 BMI_CFG_WORDS = 0x20           # 32 words (0x00..0x7c)
 BMI_RFPNE = 0x28               # next-engine (RSS-KeyGen at S0 / PRE_CC at S1)
 BMI_RCCB = 0x34                # CC-root MURAM base
-# RX BMI port ids on the LS1046A board: 6x1G (0x08..0x0d) + 2x10G (0x10,0x11).
-RX_PORT_IDS = [0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x10, 0x11]
+# RX BMI port ids:
+#   LS1046A board: 6x1G (0x08..0x0d) + 2x10G (0x10,0x11)
+#   LS1043A NSE3000: 6x1G (0x08..0x0d)
+def _detect_rx_port_ids():
+    try:
+        with open("/proc/device-tree/compatible", "rb") as f:
+            compat = f.read().replace(b"\0", b"\n")
+        if b"fsl,ls1043a" in compat:
+            return [0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D]
+    except OSError:
+        pass
+    return [0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x10, 0x11]
+
+
+RX_PORT_IDS = _detect_rx_port_ids()
 
 # Parser HWP per-port LCV window (T-M6-1 Phase 3 reversibility, F-205).
 # Per RX port: HWP regs at (BMI_COMMON? no) — the port register block base is
@@ -465,10 +478,10 @@ def board_gate():
     try:
         with open("/proc/device-tree/compatible", "rb") as f:
             compat = f.read().replace(b"\0", b"\n")
-        if b"fsl,ls1046a" not in compat:
+        if b"fsl,ls1046a" not in compat and b"fsl,ls1043a" not in compat:
             raise ValueError
     except (OSError, ValueError):
-        print("pcd-snapshot: not LS1046A — nothing to do", file=sys.stderr)
+        print("pcd-snapshot: not LS1046A/LS1043A — nothing to do", file=sys.stderr)
         sys.exit(2)
 
 

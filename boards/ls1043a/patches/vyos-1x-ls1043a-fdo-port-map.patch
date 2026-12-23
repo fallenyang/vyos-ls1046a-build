@@ -1,0 +1,63 @@
+From: Cambium NSE 3000 port <noreply@localhost>
+Subject: [PATCH] fdo: add LS1043A (Cambium NSE 3000) 6-port FMan hwport mapping
+
+On NXP LS1043A (Cambium NSE 3000), FMan 1G mEMAC probe order maps directly
+to sequential hardware RX port IDs:
+  eth0=0x08 (LAN0), eth1=0x09 (LAN1), eth2=0x0a (WAN1),
+  eth3=0x0b (WAN2), eth4=0x0c (LAN2), eth5=0x0d (LAN3)
+
+Detect fsl,ls1043a via /proc/device-tree/compatible and leave the existing
+LS1046A 5-port map (0x0c/0x0d/0x09/0x10/0x11) unchanged.
+---
+ python/vyos/ifconfig/ethernet.py      | 10 +++++++++-
+ src/conf_mode/interfaces_ethernet.py  | 11 +++++++++--
+ 2 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/python/vyos/ifconfig/ethernet.py b/python/vyos/ifconfig/ethernet.py
+index 1111111..2222222 100644
+--- a/python/vyos/ifconfig/ethernet.py
++++ b/python/vyos/ifconfig/ethernet.py
+@@ -387,10 +387,18 @@ class EthernetIf(Interface):
+         switches.
+         """
+         # Physical ingress FMan hwport IDs (DT-authoritative, all five ports).
+-        port_map = {
++        _is_ls1043a = False
++        try:
++            with open('/proc/device-tree/compatible', 'rb') as _f:
++                _is_ls1043a = b'fsl,ls1043a' in _f.read()
++        except OSError:
++            pass
++        port_map = {
++            'eth0': '0x08', 'eth1': '0x09', 'eth2': '0x0a',
++            'eth3': '0x0b', 'eth4': '0x0c', 'eth5': '0x0d',
++        } if _is_ls1043a else {
+             'eth0': '0x0c', 'eth1': '0x0d', 'eth2': '0x09',
+             'eth3': '0x10', 'eth4': '0x11',
+         }
+         port = port_map.get(self.ifname)
+         if port is None:
+diff --git a/src/conf_mode/interfaces_ethernet.py b/src/conf_mode/interfaces_ethernet.py
+index 3333333..4444444 100644
+--- a/src/conf_mode/interfaces_ethernet.py
++++ b/src/conf_mode/interfaces_ethernet.py
+@@ -462,9 +462,16 @@ def verify_offload(ethernet: dict, ethtool: Ethtool):
+         # All five DPAA ports can offload (kernel admits eth0=0x0c too). eth0
+         # is management by convention; offloading it is the operator's choice.
+-        if ifname not in ('eth0', 'eth1', 'eth2', 'eth3', 'eth4'):
++        _is_ls1043a = False
++        try:
++            with open('/proc/device-tree/compatible', 'rb') as _f:
++                _is_ls1043a = b'fsl,ls1043a' in _f.read()
++        except OSError:
++            pass
++        _allowed_fdo = ('eth0', 'eth1', 'eth2', 'eth3', 'eth4', 'eth5') if _is_ls1043a else ('eth0', 'eth1', 'eth2', 'eth3', 'eth4')
++        if ifname not in _allowed_fdo:
+             raise ConfigError(
+-                f'Interface {ifname} does not support FDO offload (supported: eth0, eth1, eth2, eth3, eth4)'
++                f'Interface {ifname} does not support FDO offload (supported: {", ".join(_allowed_fdo)})'
+             )
+ 
+     if dict_search('offload.rps', ethernet) != None:
+--
+2.47.0

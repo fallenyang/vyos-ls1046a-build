@@ -88,6 +88,7 @@ struct fman_port;
 struct fman *fman_bind(struct device *dev);
 struct device *fman_get_dev(struct fman *fman);
 struct fman_pcd *fman_get_pcd(struct fman *fman);
+const char *fman_get_loaded_ucode_id(void);
 struct fman_port *dpaa_get_rx_fman_port(struct net_device *dev);
 u8 fman_port_get_id(struct fman_port *port);
 int dpaa_get_tx_fqid(struct net_device *dev, u32 queue, u32 *fqid);
@@ -1494,10 +1495,25 @@ static int fdo_hw_parse_desc(const char *desc,
 static int fdo_hw_probe_ucode_locked(struct fdo_hw_ucode_version *out)
 {
 	struct device_node *np;
+	const char *loaded_id;
 	const u8 *blob;
 	int blob_len;
 	char desc[FDO_QEF_DESC_LEN];
 	int rc;
+
+	/* Prefer the actual IRAM-loaded microcode ID (supports initramfs
+	 * override on boards whose U-Boot injects an older DT ucode).
+	 */
+	loaded_id = fman_get_loaded_ucode_id();
+	if (loaded_id && loaded_id[0]) {
+		rc = fdo_hw_parse_desc(loaded_id, out);
+		if (!rc) {
+			fdo_pr_info("hw: FMan microcode %u.%u.%u (\"%s\")\n",
+				    out->family, out->major, out->minor,
+				    out->description);
+			return 0;
+		}
+	}
 
 	np = of_find_compatible_node(NULL, NULL, "fsl,fman-firmware");
 	if (!np) {
@@ -4114,9 +4130,12 @@ int fdo_hw_flow_preflight(const struct fdo_flow_key *key,
 	if (rc)
 		return rc;
 
-	/* Never NAT- or VLAN-offload the eth0 management lifeline, even when the
-	 * corresponding global gate is enabled. It remains available for SSH/recovery. */
-	if ((action_flags & (FDO_ACT_NAT_SRC | FDO_ACT_NAT_DST | FDO_ACT_PAT |
+	/* Never NAT- or VLAN-offload the LS1046A Mono eth0 management lifeline
+	 * (hwport 0x0c), even when the corresponding global gate is enabled.
+	 * On LS1043A (Cambium NSE 3000), 0x0c is LAN2 (eth4), not eth0.
+	 */
+	if (of_machine_is_compatible("fsl,ls1046a") &&
+	    (action_flags & (FDO_ACT_NAT_SRC | FDO_ACT_NAT_DST | FDO_ACT_PAT |
 			     FDO_ACT_VLAN_PUSH | FDO_ACT_VLAN_POP)) &&
 	    port_id == FDO_HW_PORT_ETH0_MGMT)
 		return -EOPNOTSUPP;

@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Cambium NSE 3000 front-panel Cloud LED daemon.
+
+Controls ONLY bit 0x40 of output register 2 on PCA9555 (i2c-0 addr 0x20) via
+strict read-modify-write. Active-low: 0 = ON, 1 = OFF.
+
+Behavior:
+  - Startup: 3 quick blinks (100 ms ON / 100 ms OFF).
+  - Priority 1 (Error strobe, 5 Hz, 100 ms ON / 100 ms OFF), checked every 5 s:
+      * Any thermal_zone >= 80000 mC (80 C)
+      * Any bman-err / qman-err / fman-err IRQ count > 0
+      * /sys/module/fdo missing
+      * fe_arm "Faulted ports:" != "(none)" (when debugfs file is readable)
+      * Any failed systemd unit
+  - Priority 2 (Traffic flicker, 150 ms interval):
+      * Sums rx_bytes + tx_bytes across eth0..eth5 (sysfs) every tick
+      * Periodically polls FDO YNL get-port-stats (hw-rx-bytes + hw-tx-bytes)
+        in-process (every 1.5 s) so purely HW-offloaded flows flicker the LED
+      * Flickers ON/OFF when delta >= 2048 bytes; OFF when idle
+  - On SIGTERM / SIGINT: forces bit 0x40 back to 1 (LED OFF) and exits cleanly.
+"""
+
+import fcntl
+import glob
+import os
+import signal
+import subprocess
+import sys
+import time
+
+I2C_DEV = "/dev/i2c-0"
+I2C_SLAVE = 0x0703
+PCA9555_ADDR = 0x20
+PCA9555_REG_OUT0 = 2
+CLOUD_LED_MASK = 0x40
+
+IFACES = tuple(f"eth{i}" for i in range(6))
+TRAFFIC_INTERVAL = 0.15
+ERROR_STROBE_HALF = 0.10
+HEALTH_INTERVAL = 5.0
+HW_STATS_INTERVAL = 1.5
+HW_ACTIVE_HOLD = 1.8
+TRAFFIC_THRESHOLD = 2048
+TEMP_LIMIT_MC = 80000
+
+FE_ARM_PATHS = (
+    "/sys/kernel/debug/fman_pcd/0/fe_arm",
+    "/sys/kernel/debug/fdo/fe_arm",
+)
+
+_stop = False
+
+
+def _on_signal(signum, frame):
+    global _stop
+    _stop = True
+
+
+class CloudLed:
+    def __init__(self, dev=I2C_DEV, addr=PCA9555_ADDR):
+        self.fd = os.open(dev, os.O_RDWR)
+        fcntl.ioctl(self.fd, I2C_SLAVE, addr)
+        self.state = None
+
+    def _read_reg(self, reg):
+        os.write(self.fd, bytes([reg]))
+        return os.read(self.fd, 1)[0]
+
+    def _write_reg(self, reg, val):
+        os.write(self.fd, bytes([reg, val]))
+
+    def set(self, on):
+        if self.state is on:
+            return
+        cur = self._read_reg(PCA9555_REG_OUT0)
+        if on:
+            nxt = cur & ~CLOUD_LED_MASK
+        else:
+            nxt = cur | CLOUD_LED_MASK
+        if nxt != cur:
+            self._write_reg(PCA9555_REG_OUT0, nxt)
+        self.state = on
+
+    def close(self):
+        try:
+            self.set(False)
+        finally:
+            os.close(self.fd)
+
+
+def read_sysfs_bytes():
+    total = 0
+    for iface in IFACES:
+        base = f"/sys/class/net/{iface}/statistics"
+        for name in ("rx_bytes", "tx_bytes"):
+            try:
+                with open(f"{base}/{name}", "r") as f:
+                    total += int(f.read().strip())
+            except OSError:
+                pass
+            except ValueError:
+                pass
+    return total
+
+
+def open_fdo_ynl():
+    pyynl_dir = "/usr/share/ynl/pyynl"
+    spec_path = "/usr/share/ynl/specs/fdo.yaml"
+    if not (os.path.isdir(pyynl_dir) and os.path.isfile(spec_path)):
+        return None
+    try:
+        if pyynl_dir not in sys.path:
+            sys.path.insert(0, pyynl_dir)
+        from lib import YnlFamily  # type: ignore
+
+        return YnlFamily(spec_path, "")
+    except Exception:
+        return None
+
+
+def read_fdo_hw_bytes(ynl):
+    if ynl is None:
+        return None
+    total = 0
+    try:
+        for iface in IFACES:
+            try:
+                with open(f"/sys/class/net/{iface}/ifindex", "r") as f:
+                    ifindex = int(f.read().strip())
+            except OSError:
+                continue
+            resp = ynl.do("get-port-stats", {"ifindex": ifindex})
+            if isinstance(resp, dict):
+                total += int(resp.get("hw-rx-bytes", 0))
+                total += int(resp.get("hw-tx-bytes", 0))
+    except Exception:
+        return None
+    return total
+
+
+def check_error():
+    # 1) Thermal zones >= 80 C
+    for path in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+        try:
+            with open(path, "r") as f:
+                if int(f.read().strip()) >= TEMP_LIMIT_MC:
+                    return True
+        except (OSError, ValueError):
+            pass
+
+    # 2) DPAA1 error IRQs > 0
+    try:
+        with open("/proc/interrupts", "r") as f:
+            for line in f:
+                if (
+                    "bman-err" in line
+                    or "qman-err" in line
+                    or "fman-err" in line
+                ):
+                    parts = line.split(":", 1)
+                    if len(parts) == 2:
+                        for tok in parts[1].split():
+                            if tok.isdigit():
+                                if int(tok) > 0:
+                                    return True
+                            else:
+                                break
+    except OSError:
+        pass
+
+    # 3) FDO module loaded
+    if not os.path.isdir("/sys/module/fdo"):
+        return True
+
+    # 4) FDO fe_arm faulted ports
+    for path in FE_ARM_PATHS:
+        if os.path.isfile(path):
+            try:
+                with open(path, "r") as f:
+                    for line in f:
+                        if line.startswith("Faulted ports:"):
+                            val = line.split(":", 1)[1].strip()
+                            if val and val != "(none)":
+                                return True
+            except OSError:
+                pass
+            break
+
+    # 5) Failed systemd units
+    try:
+        res = subprocess.run(
+            ["systemctl", "--failed", "--no-legend", "--plain"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return True
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return False
+
+
+def main():
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    led = CloudLed()
+    try:
+        # Startup heartbeat: 3 quick blinks
+        for _ in range(3):
+            if _stop:
+                return
+            led.set(True)
+            time.sleep(0.10)
+            led.set(False)
+            time.sleep(0.10)
+
+        ynl = open_fdo_ynl()
+        prev_sys = read_sysfs_bytes()
+        prev_hw = read_fdo_hw_bytes(ynl)
+        last_health = 0.0
+        last_hw = time.monotonic()
+        last_ynl_retry = time.monotonic()
+        hw_active_until = 0.0
+        in_error = False
+        blink_phase = False
+
+        while not _stop:
+            now = time.monotonic()
+
+            if now - last_health >= HEALTH_INTERVAL:
+                in_error = check_error()
+                last_health = now
+
+            if in_error:
+                blink_phase = not blink_phase
+                led.set(blink_phase)
+                time.sleep(ERROR_STROBE_HALF)
+                continue
+
+            cur_sys = read_sysfs_bytes()
+            delta_sys = cur_sys - prev_sys
+            prev_sys = cur_sys
+
+            if now - last_hw >= HW_STATS_INTERVAL:
+                if ynl is None and now - last_ynl_retry >= 60.0:
+                    ynl = open_fdo_ynl()
+                    last_ynl_retry = now
+                cur_hw = read_fdo_hw_bytes(ynl)
+                if cur_hw is not None:
+                    if prev_hw is not None and (cur_hw - prev_hw) >= TRAFFIC_THRESHOLD:
+                        hw_active_until = now + HW_ACTIVE_HOLD
+                    prev_hw = cur_hw
+                elif ynl is not None:
+                    ynl = None
+                    last_ynl_retry = now
+                last_hw = now
+
+            if delta_sys >= TRAFFIC_THRESHOLD or now < hw_active_until:
+                blink_phase = not blink_phase
+                led.set(blink_phase)
+            else:
+                blink_phase = False
+                led.set(False)
+
+            time.sleep(TRAFFIC_INTERVAL)
+    finally:
+        led.close()
+
+
+if __name__ == "__main__":
+    main()

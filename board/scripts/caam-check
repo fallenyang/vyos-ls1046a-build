@@ -86,15 +86,21 @@ EXIT=0
 mark_fail() { EXIT=1; }
 
 # ---------------------------------------------------------------------------
-# Board gate. Same idiom as fan-check / vyos-postinstall.
+# Board gate: require a Layerscape CAAM DT node or bound caam_jr driver.
 # ---------------------------------------------------------------------------
-if [ ! -f /proc/device-tree/compatible ] \
-   || ! tr '\0' '\n' < /proc/device-tree/compatible | grep -q 'fsl,ls1046a'; then
-    echo "caam-check: not LS1046A — nothing to report" >&2
+_has_caam=0
+for _cand in /proc/device-tree/soc/crypto@* /proc/device-tree/crypto@*; do
+    [ -d "$_cand" ] && _has_caam=1 && break
+done
+[ -d /sys/bus/platform/drivers/caam_jr ] && _has_caam=1
+if [ "$_has_caam" -eq 0 ]; then
+    echo "caam-check: no CAAM controller detected" >&2
     exit 2
 fi
 
-printf "%scaam-check%s — LS1046A SEC 5.4 status\n" "$C_BOLD" "$C_RST"
+_board_model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
+[ -n "$_board_model" ] || _board_model="Layerscape CAAM"
+printf "%scaam-check%s — %s SEC status\n" "$C_BOLD" "$C_RST" "$_board_model"
 
 # ---------------------------------------------------------------------------
 # 1. SoC controller presence (devicetree)
@@ -341,7 +347,10 @@ fi
 # ---------------------------------------------------------------------------
 hdr "5c) LS1046A SCFG snoop & CCI QoS registers"
 
-if [ "$(id -u)" = "0" ] && [ -r /dev/mem ] && command -v python3 >/dev/null 2>&1; then
+if [ ! -f /proc/device-tree/compatible ] \
+   || ! tr '\0' '\n' < /proc/device-tree/compatible | grep -q 'fsl,ls1046a'; then
+    skip "SCFG snoop/CCI QoS decode skipped (LS1046A-only; this SoC lacks CCI-400)"
+elif [ "$(id -u)" = "0" ] && [ -r /dev/mem ] && command -v python3 >/dev/null 2>&1; then
     SCFG_OUT=$(python3 -c '
 import mmap, os, struct
 PG = 4096
@@ -433,13 +442,16 @@ if [ -d /sys/module/fdo ]; then
     refcnt=$(cat /sys/module/fdo/refcnt 2>/dev/null || echo "?")
     ok "fdo module loaded (version=${ver}, refcnt=${refcnt})"
 
-    # Pull the per-subsystem 'ready' banners from the persistent journal —
-    # the kernel ring buffer ages them out on long-running systems.
+    # Pull init banners from BOTH dmesg and journalctl: on live-boot systems
+    # early kernel messages (including FMan microcode & fdo init banners) can
+    # precede systemd-journald, while journalctl keeps post-boot events after
+    # ring-buffer wrap.
+    FDO_LOG_DMESG=$(dmesg 2>/dev/null | sed -E 's/^\[[^]]+\] //' | grep -E '^fdo:' || true)
+    FDO_LOG_JRNL=''
     if command -v journalctl >/dev/null 2>&1; then
-        FDO_LOG=$(journalctl -k -b -o cat 2>/dev/null | grep -E '^fdo:' || true)
-    else
-        FDO_LOG=$(dmesg 2>/dev/null | sed -E 's/^\[[^]]+\] //' | grep -E '^fdo:' || true)
+        FDO_LOG_JRNL=$(journalctl -k -b -o cat 2>/dev/null | grep -E '^fdo:' || true)
     fi
+    FDO_LOG=$(printf "%s\n%s\n" "$FDO_LOG_DMESG" "$FDO_LOG_JRNL" | sed '/^$/d')
 
     if [ -n "$FDO_LOG" ]; then
         # Each of these banners is logged exactly once at module init by
@@ -449,6 +461,23 @@ if [ -d /sys/module/fdo ]; then
         fo=$(printf    "%s\n" "$FDO_LOG" | grep -m1 'flow_offload: ready'        || true)
         genl=$(printf  "%s\n" "$FDO_LOG" | grep -m1 "genl family 'fdo' registered" || true)
         ready=$(printf "%s\n" "$FDO_LOG" | grep -m1 '^fdo: ready'                || true)
+
+        # Fallback if early banners aged out of dmesg and preceded journald.
+        if [ -z "$ucode" ]; then
+            ucode=$(dmesg 2>/dev/null | sed -E 's/^\[[^]]+\] //' | grep -m1 'FM_CTL microcode' || true)
+        fi
+        if [ -z "$ucode" ] && command -v ynl >/dev/null 2>&1 && [ "$(id -u)" = "0" ]; then
+            ucode=$(ynl --family fdo --do get-info 2>/dev/null | python3 -c '
+import ast, sys
+try:
+    d = ast.literal_eval(sys.stdin.read()).get("info", {})
+    fam, maj, mn = int(d.get("ucode-family", 0)), int(d.get("ucode-major", 0)), int(d.get("ucode-minor", 0))
+    if fam >= 210:
+        print(f"ynl get-info: FMan microcode {fam}.{maj}.{mn}")
+except Exception:
+    pass
+' || true)
+        fi
 
         [ -n "$ucode"  ] && ok "FMan microcode loaded"    && note "$ucode"   || warn "no 'FMan microcode' banner — ucode load may have failed"
         [ -n "$flow"   ] && ok "fdo flow subsystem ready" && note "$flow"

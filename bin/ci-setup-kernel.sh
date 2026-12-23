@@ -949,6 +949,17 @@ else
     echo "ERROR: $RTL8211FS_COMBO_PATCH missing"; exit 1
 fi
 
+# FMan microcode initramfs override (e.g. Cambium NSE 3000 LS1043A):
+# loads user-supplied fsl_fman_ucode_210_10_1.bin via firmware_request_nowarn()
+# with DT fallback, and exposes fman_get_loaded_ucode_id() to dpaa_fman_caps/fdo.
+FMAN_UCODE_OVERRIDE_PATCH="$COMMON_FIXES_DIR/186-fman-ucode-initramfs-override.patch"
+if [ -f "$FMAN_UCODE_OVERRIDE_PATCH" ]; then
+    echo "### Staging $(basename "$FMAN_UCODE_OVERRIDE_PATCH") (FMan microcode initramfs override)"
+    cp "$FMAN_UCODE_OVERRIDE_PATCH" "$KERNEL_PATCHES/"
+else
+    echo "ERROR: $FMAN_UCODE_OVERRIDE_PATCH missing"; exit 1
+fi
+
 ### FDO in-tree kernel patches: none.
 #
 # There is no flavor-gated patch bucket any more. This block used to stage

@@ -1,0 +1,14 @@
+[Unit]
+Description=Cambium NSE 3000 Cloud LED daemon (traffic activity + error strobe)
+After=multi-user.target systemd-modules-load.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nse3000-ledd
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
