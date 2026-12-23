@@ -5,7 +5,8 @@
 # Stock Cambium U-Boot 2018.09.3 implements built-in bootcount/bootlimit
 # rollback in bootdelay_process (@ 0x8201e4c0): when upgrade_available=1 and
 # bootcount reaches bootlimit (3), U-Boot flips mmc_active_root back to 1
-# (stock Cambium OS on mmcblk0p1) and saves the environment.
+# (VyOS Slot A `vyos-slot-a` — or optional stock Cambium OS during bring-up —
+# on mmcblk0p1) and saves the environment.
 #
 # Zero eMMC env writes occur on normal boots when upgrade_available is not 1.
 
@@ -18,23 +19,30 @@ if [ ! -f "$COMPAT" ] || ! tr '\0' '\n' < "$COMPAT" | grep -qE 'cambium,nse3000|
     exit 0
 fi
 
-# Wait up to 120s for VyOS config commit and a login path.
-waited=0
-while [ "$waited" -lt 120 ]; do
-    if [ -f /tmp/vyos-config-status ] && \
-       (systemctl is-active --quiet serial-getty@ttyS0.service 2>/dev/null || \
-        systemctl is-active --quiet ssh.service 2>/dev/null || \
-        systemctl is-active --quiet sshd.service 2>/dev/null); then
-        break
-    fi
-    sleep 2
-    waited=$((waited + 2))
-done
+MODE="${1:-timer}"
 
-if [ ! -f /tmp/vyos-config-status ]; then
-    logger -t vyos-boot-confirm-ls1043a -p daemon.warn \
-        "VyOS config commit did not finish within 120s; leaving U-Boot trial counter armed"
-    exit 1
+if [ "$MODE" = "--shutdown" ]; then
+    # Do not block shutdown or confirm boot if VyOS never finished initializing.
+    [ -f /tmp/vyos-config-status ] || exit 0
+else
+    # Wait up to 120s for VyOS config commit and a login path.
+    waited=0
+    while [ "$waited" -lt 120 ]; do
+        if [ -f /tmp/vyos-config-status ] && \
+           (systemctl is-active --quiet serial-getty@ttyS0.service 2>/dev/null || \
+            systemctl is-active --quiet ssh.service 2>/dev/null || \
+            systemctl is-active --quiet sshd.service 2>/dev/null); then
+            break
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+
+    if [ ! -f /tmp/vyos-config-status ]; then
+        logger -t vyos-boot-confirm-ls1043a -p daemon.warn \
+            "VyOS config commit did not finish within 120s; leaving U-Boot trial counter armed"
+        exit 1
+    fi
 fi
 
 if ! command -v fw_printenv >/dev/null 2>&1 || \

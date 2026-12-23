@@ -202,6 +202,20 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 | **CPUfreq & Thermals** | **PASS** | `qoriq_cpufreq` (`conservative`, `500/600/1000/1200 MHz`); 5/5 zones `54–56 °C` idle |
 | **VPP** | **Installed** | `/usr/bin/vpp` and `/usr/bin/vppctl` present |
 
+### Post-Polish Production Verification (Both Slot A & Slot B)
+
+- **Full kernel module set (`6.18.68-1-vyos-rtl`):** Built and installed all **`1,389` stripped `.ko.xz` modules** (`26 MiB` uncompressed, exact `vermagic: 6.18.68-1-vyos-rtl SMP preempt mod_unload modversions aarch64`, `CONFIG_MODULE_SIG_ALL=` since `CONFIG_MODULE_SIG_FORCE` is off) on both slots with `depmod` metadata synced. Verified live `modprobe` for `nft_nat`, `nft_masq`, `nft_reject`, `nft_log`, `nft_limit`, `nft_flow_offload`, `xfrm_user`, `esp4`, `esp6`, `tun`, `ppp_generic`, `pppoe`, `vrf`, `bonding`, `vxlan`, `veth`, `sch_htb`, `sch_cake`, and `ifb`. Added `/etc/modules-load.d/vyos-nse3000.conf` (`vrf`) so `systemd-sysctl` sets `net/vrf/strict_mode=1` with zero warning.
+- **Masked LS1046A-only & unused benchmark units:** Disabled and symlinked to `/dev/null` on both slots: `monoledd.service` (previously crash-looping every 35 s), `vyos-led-reconcile.{timer,path,service}`, `vyos-fan-reconcile.service`, `fan-pid.service`, `fastnetmon.service`, `netperf.service`, `vmtouch.service`, `atop.service`, and `atopacct.service`. Switched `tuned` profile to `network-throughput`.
+  - Cold boot time dropped from **`1m 36.2s` → `50.7s`** (`16.280s` kernel + `34.442s` userspace).
+  - Disk usage dropped from **`713M (39%)` → `645M (35%)`** on `mmcblk0p2` even with all `1,389` modules installed.
+  - `journalctl -b -p warning` is completely free of `monoledd`, `Fan reconciliation`, and `net/vrf/strict_mode` warnings; `dmesg -l err,crit,alert,emerg` is empty; `systemctl --failed` = `0 loaded units listed.`
+- **Boot confirm, security & longevity:**
+  - Installed [`boards/ls1043a/scripts/vyos-boot-confirm-ls1043a`](../boards/ls1043a/scripts/vyos-boot-confirm-ls1043a) (with `--shutdown` guard) to `/usr/local/bin/vyos-boot-confirm` on both slots so U-Boot `bootlimit=3` auto-disarms after healthy boots.
+  - Removed upstream's publicly published `vanityssh@vyos` SSH key from `/config/config.boot` while preserving the default `vyos` password, and pointed `system update-check url` at `fallenyang/vyos-ls1046a-build/refs/heads/main/version.json`.
+  - Reformatted `/dev/mmcblk0p3` (`/mnt/data`) with `mkfs.ext4 -I 256 -L vyos-data` (`Inode size: 256`, clearing the Year-2038 warning).
+  - Added `/etc/systemd/journald.conf.d/99-emmc.conf` (`SystemMaxUse=64M`, `RuntimeMaxUse=32M`, `MaxRetentionSec=2week`) to protect the 8 GB eMMC.
+  - Updated `/usr/share/vyos/templates/login/default_motd.j2` and `/etc/motd` on both slots to display `Cambium Networks NSE 3000 — NXP LS1043A`.
+
 ---
 
 ## 7. Open Items / Next Steps
