@@ -216,6 +216,23 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
   - Added `/etc/systemd/journald.conf.d/99-emmc.conf` (`SystemMaxUse=64M`, `RuntimeMaxUse=32M`, `MaxRetentionSec=2week`) to protect the 8 GB eMMC.
   - Updated `/usr/share/vyos/templates/login/default_motd.j2` and `/etc/motd` on both slots to display `Cambium Networks NSE 3000 — NXP LS1043A`.
 
+### Full Live Feature Validation Suite (T1–T10, Zero Crashes)
+
+All tests ran in-memory (`commit` only, never `save`) over `eth3` (WAN2 `CIENA-XGI XCVR-B00CRJ` RJ45 SFP) against a Linux host at `192.168.200.50/24`, followed by a clean reboot to the pristine saved config:
+
+| Suite | Feature | Result | Verified Evidence |
+| :--- | :--- | :--- | :--- |
+| **T1** | Hardware core (DPAA1, SFP I2C, HWRNG, PTP, DMA, eMMC, thermals, CPUfreq) | **PASS** | `i2c-1 0x50` EEPROM (`CIENA-XGI XCVR-B00CRJ`, `XGIGTW2007281171`, `200821`); `rng-caam` `256 B` in `0.301 s` (`0.8 kB/s`, `unique=164/256`, `mean=120.86`); `/dev/ptp0` `dt=100.10 ms`; 5/5 thermals `55–57 °C`; `cpufreq` `performance` @ `1.2 GHz`; eMMC `HS200 8-bit @ 200 MHz, 1.80 V`; `0` DPAA1 err IRQs |
+| **T2** | DPAA1 wire-speed TCP + 4-CPU QMan spread + `sg`/`gro` offload | **PASS** | Ping `20/20` (`0.340 ms` avg, `0%` loss); 1-stream `100 MiB`: **`899.4` RX / `914.5` TX Mbps**; 4-stream `4×50 MiB`: **`896.5` RX / `909.1` TX Mbps**; QMan IRQs spread across CPUs 0–3 (`47034 / 67257 / 49780 / 48183`); `0` RX/TX errors/drops; `ZERO Err FD status`; `sg+gro on` ping `0.306 ms` (`860.2` RX, `937.4` TX Mbps in T8) |
+| **T3** | 802.1Q VLAN tagging (`eth3.100`) | **PASS** | Ping `20/20` (`0.324 ms` avg, `0%` loss), `20 MiB` TCP **`840.9 Mbps` RX** |
+| **T4** | NAT (SNAT masquerade + DNAT) + stateful `nftables` FW + conntrack | **PASS** | DNAT `18080→10.250.0.1:18081` echoed cleanly; SNAT masqueraded `10.250.0.1→192.168.200.2`; FW rule `40` dropped & logged `DPT=18082` (`2.00 s` timeout, `2 pkts / 120 B`, `[ipv4-INP-filter-40-D]`); `[ASSURED]` conntrack entries |
+| **T5** | Live eBGP (FRRouting) peering & kernel FIB install | **PASS** | Peered with RFC 4271 host speaker (`AS 65002`) → **`Established`** (`State/PfxRcd = 1`, `PfxSnt = 2`); host received `10.250.0.0/24`; Linux FIB installed `10.252.0.0/24 nhid 20 via 192.168.200.50 dev eth3 proto bgp metric 20` |
+| **T6** | VRF isolation (`vrf blue`, table `100`) | **PASS** | `10.253.99.0/24` isolated in `vrf blue`, absent from main table, `net.vrf.strict_mode = 1` |
+| **T7** | WireGuard + live CAAM Era 8 IPsec/XFRM ESP + ARMv8 CE | **PASS** | `wg0` UP (`UDP 51820`); live `rfc4106(gcm(aes))` ESP pushed `20 MiB` (`0` failed, `151.0 Mbps` loopback enc+dec) firing **all 3 CAAM Job Rings** (`1710000.jr`: `4381→11361`, `1720000.jr`: `0→10728`, `1730000.jr`: `0→496`); ARMv8 CE `AES-256-GCM` = **`452.2 MB/s` (`3.62 Gbps`)** |
+| **T8** | QoS traffic shaping (`CAKE` @ `100mbit`) | **PASS** | Shaped `50 MiB` egress to **`95.6 Mbps`** (`4.387 s`, `tc cake` verified); after removal returned to **`937.4 Mbps`** (`0.447 s`) |
+| **T9** | VPP `v25.10.0` `AF_XDP ZERO-COPY` (direct daemon, `256×2M` hugepages) | **PASS** | Attached `eth3` in **`zero-copy`** mode (`af_xdp_pool: RX port on XSK bpid 6`, `buffer 2048, offset 256, max frame 1792`); with `eth3` promisc + matched MAC: VPP→host `4/5` (seq 1 ARP), host→VPP **`10/10` (`0%` loss, `0.485 ms` avg RTT)**; zero crash/oops on attach or detach *(note: VyOS `set vpp` CLI requires `isolcpus=` on kernel cmdline via `set system option kernel cpu isolate-cpus ...`)* |
+| **T10** | Clean reboot to pristine saved config & final audit | **PASS** | MOTD persisted (`Cambium Networks NSE 3000 — NXP LS1043A`); `0` failed systemd units; `0` `dmesg` errors; `modprobe -a` (19 router modules) `OK` with `0` unknown params; boot time `51.472s`; `mmcblk0p2` `653M/2.0G (35%)`; `eth3` `1000Mb/s Full FIBRE`; `fw_printenv`: `2/0/0/3`; thermals `56–58 °C` |
+
 ---
 
 ## 7. Open Items / Next Steps
