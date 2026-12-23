@@ -15,7 +15,7 @@ Board layer artifacts live under [`boards/ls1043a/`](../boards/ls1043a/).
 | :--- | :--- | :--- |
 | **SoC / CPU** | NXP **LS1043AE Rev1.1** (`SVR 0x87920011`), 4× Cortex-A53 @ 1.2 GHz | NXP LS1046A (`SVR 0x87070010`), 4× Cortex-A72 @ 1.6 GHz |
 | **RAM** | **4 GB DDR4** (32-bit, CL=11, ECC off; `3.7 GiB` usable in Linux 6.18) | 8 GB ECC DDR4 |
-| **FMan / Microcode** | FMan **v3L** @ 500 MHz, ucode **`106.4.18`** (eMMC `0x900000`) | FMan v3H @ 700 MHz, ucode `210.10.1` |
+| **FMan / Microcode** | FMan **v3H** @ 500 MHz (`384 KiB` MURAM, `64 KiB` IRAM, `128` BMI tasks, `84` open DMAs); stock eMMC ucode **`106.4.18`** (`0x900000`), non-destructively overridable at boot to user-supplied **`210.10.1`** via early initramfs CPIO | FMan v3H @ 700 MHz, ucode `210.10.1` |
 | **QE Firmware** | `0.0.1 for LS1021a r1.0` (eMMC `0x940000`) | — |
 | **Storage** | **8 GB eMMC** (`DG4008`, `7.28 GiB`, 8-bit HS200, `big-endian`, `dma-coherent`) | 64 MiB QSPI NOR + 32 GB eMMC |
 | **Ethernet** | **6× 1G direct FMan mEMACs** (no switch, no 10G SFP+): 2× dual-mode RJ45/SFP combo (`WAN1`/`WAN2`, `RTL8211F`) + 4× single RJ45 (`LAN0`–`LAN3`, QSGMII `0x001cc942`) | 3× 1G SGMII (GPY115C) + 2× 10G SFP+ |
@@ -23,7 +23,7 @@ Board layer artifacts live under [`boards/ls1043a/`](../boards/ls1043a/).
 | **Thermal Zones** | 5× on-die zones (`ddr`, `serdes`, `fman`, `cluster`, `sec`; ~54–55 °C idle) | On-die + EMC2305/INA234 |
 | **Console** | `ttyS0` @ `0x21c0500` (`115200 8N1`) | `ttyS0` @ `0x21c0500` (`115200 8N1`) |
 | **USB** | 2× USB 3.0 DWC3 xHCI host (`0x2f00000`, `0x3000000`) | 1× USB-C 3.1 DWC3 |
-| **Peripherals** | GPIO reset button, 4× `imx-i2c`, no `/dev/tpm*` present | EMC2305 fan, LP5812 LED, PCF2131 RTC |
+| **Peripherals** | GPIO reset button, 4× `imx-i2c`, PCA9555 Cloud LED (`i2c-0` `0x20` reg `2` bit `0x40`, active-low, driven by `nse3000-ledd`), no `/dev/tpm*` present | EMC2305 fan, LP5812 LED, PCF2131 RTC |
 
 ### eMMC Layout (`mmcblk0`, 512-byte sectors)
 
@@ -156,13 +156,15 @@ All required drivers are already built-in (`=y`) in the published `vyos-2026.12.
 1. **U-Boot 2018.09.3 `booti` format:**
    - `live/vmlinuz` in the ISO is **gzip-compressed** (`40,528,384` B uncompressed) — must `gunzip` to raw ARM64 `Image` (verified `ARMd` magic at `0x38`).
    - `live/initrd.img` (Zstandard-compressed) must be wrapped with `mkimage -A arm64 -O linux -T ramdisk -C none` into `uInitrd`.
-2. **`fdo.ko` / FMan v3L microcode `106.4.18`:**
-   - Kernel reports `fsl_dpa dpaa-ethernet.0: FMan PCD caps = 0x00 (ucode <210 or DT probe failed; no PCD offload)`.
-   - Pass `module_blacklist=fdo` in bootargs and clear `/etc/modules-load.d/fdo.conf` so `systemd-modules-load.service` does not fail.
+2. **`fdo.ko` / FMan microcode `106.4.18` vs. `210.10.1`:**
+   - With stock eMMC microcode `106.4.18`, the kernel reports `FMan PCD caps = 0x00 (ucode <210 or DT probe failed; no PCD offload)`.
+   - Live boot logs (`fman_pcd: ready (84 KiB MURAM reserved at offset 0x4ac00)`) proved the NSE 3000 actually carries **FMan v3H** — the same FMan IP core as LS1046A (500 MHz vs. 700 MHz).
+   - Fixed by [`kernel/common/patches/fixes/186-fman-ucode-initramfs-override.patch`](../kernel/common/patches/fixes/186-fman-ucode-initramfs-override.patch) (loads user-supplied `fsl_fman_ucode_210_10_1.bin` via `firmware_request_nowarn()` with DT fallback and exposes `fman_get_loaded_ucode_id()`), `kernel/fdo/oot-modules/fdo/fdo_hw.c` (guards LS1046A mgmt port `0x0c` exclusion so NSE 3000 `eth4`/`LAN2` supports full NAT/VLAN offload), [`boards/ls1043a/patches/vyos-1x-ls1043a-fdo-port-map.patch`](../boards/ls1043a/patches/vyos-1x-ls1043a-fdo-port-map.patch), and [`boards/ls1043a/patches/vyos-1x-ceetm-hw-tc-offload.patch`](../boards/ls1043a/patches/vyos-1x-ceetm-hw-tc-offload.patch).
+   - **No proprietary NXP firmware binary is stored in this repository.** Pass `module_blacklist=fdo` only when booting without a user-supplied `210.10.1` early initramfs override; [`boards/ls1043a/boot/boot.cmd`](../boards/ls1043a/boot/boot.cmd) now leaves `fdo` enabled.
 3. **BUG FOUND & FIXED — `board/scripts/vyos-offload-fdo` blocks all Ethernet commits on non-LS1046A boards:**
    - `vyos-1x-031-offload-fdo-cli.patch` invokes `vyos-offload-fdo --port <p> family 0` on every `interfaces ethernet` commit (even with no offload enabled).
    - Previously, the script ran `die "not an LS1046A board — refusing to operate"` **before** checking `disengage` / `family 0` or `if [ ! -d /sys/module/fdo ]`, causing every Ethernet commit to fail with `rc=1`.
-   - **Fix applied in this branch** (`board/scripts/vyos-offload-fdo`): exit `0` gracefully for `disengage` / `family 0` on non-LS1046A boards.
+   - **Fix applied:** `board/scripts/vyos-offload-fdo` now accepts `fsl,ls1043a` alongside `fsl,ls1046a` and exits `0` gracefully for `disengage` / `family 0` when `fdo` is absent.
 4. **DWC3 quirk log message (cosmetic / to guard):**
    - Kernel patch `4006` logs `dwc3 2f00000.usb: LS1046A DWC3 quirks applied (AVOID_BEI|TRUST_TX_LENGTH)` unconditionally on LS1043A too (no adverse effects observed during host controller probe).
 5. **Ext4 journal checkpointing:**
@@ -235,16 +237,64 @@ All tests ran in-memory (`commit` only, never `save`) over `eth3` (WAN2 `CIENA-X
 
 ---
 
-## 7. Open Items / Next Steps
+## 7. FDO (`fdo.ko 2.1.0`) Hardware Offload, QMan CEETM, Default Tuning & Cloud LED Daemon
+
+> **Proprietary Firmware Notice:** This repository does **not** include NXP `fsl_fman_ucode_210_10_1.bin` or any vendor firmware dump. All FDO tests below used a user-supplied, authorized `210.10.1` microcode binary (`Microcode version 210.10.1 for LS1043 r1.0`) loaded non-destructively from a Debian usrmerge-safe early initramfs CPIO prepend — raw eMMC `0..64 MiB` was never modified.
+
+### FMan v3H Discovery & Boot Banners
+- `fsl-fman 1a00000.fman: FM_CTL microcode 210.10.1 loaded (12851 words, firmware): Microcode version 210.10.1 for LS1043 r1.0`
+- `fsl-fman 1a00000.fman: fman_pcd: ready (84 KiB MURAM reserved at offset 0x4ac00)`
+- `fsl_dpa dpaa-ethernet.0: FMan PCD caps = 0x17 (CC HM POL PARSER)`
+- `fdo.ko 2.1.0` auto-loads via `/etc/modules-load.d/fdo.conf` across all 6 ports (`eth0=0x08`, `eth1=0x09`, `eth2=0x0a`, `eth3=0x0b`, `eth4=0x0c`, `eth5=0x0d`).
+
+### Live FDO / CEETM / Policer Test Suite (T1–T5, Verified on Slot B)
+
+| Test | Workload | Result | Measured Evidence |
+| :--- | :--- | :--- | :--- |
+| **T1** | Cold-boot autoload & baseline | **PASS** | `fdo.ko 2.1.0` + `210.10.1` loaded, `55–57 °C`, `bman/qman/fman-err = 0 0 0 0`, `0` kernel errors |
+| **T2** | Direct `eth1` baseline | **PASS** | Ping `0.296 ms` avg (`0.250–0.413 ms`, `0%` loss); 1s `877.8` RX / `930.3` TX Mbps; 4s `892.6` RX / `858.4` TX Mbps |
+| **T3a** | Software forwarding (`eth1.100↔eth1.200`) | **PASS** | Ping `0.505 ms` avg; 1s `821.6 Mbps` (`softirq 3.3%`); 4s `671.4 Mbps` (`softirq 1.0%`) |
+| **T3b** | **FDO HW** IPv4 + 802.1Q VLAN | **PASS** | Ping `0.517 ms`; 1s `831.0–837.9 Mbps`; 4s `722.4 Mbps` (+7.6%); **`SIRQ=0.0%`, `IRQ=0.0%`**; `+195.4 MB / +132,092 pkts` in `hw-rx-bytes` |
+| **T3c** | **FDO HW** IPv4 NAT44 masquerade + VLAN | **PASS** | 1s `827.1 Mbps`, 4s `739.1 Mbps`, **`SIRQ=0.0%`, `IRQ=0.0%`**, SNAT verified, `+206.3 MB / +146,113 pkts` in HW |
+| **T3d** | **FDO HW** IPv6 + 802.1Q VLAN | **PASS** | Ping `0.545 ms` (`0%` loss); 1s `825.6 Mbps`, 4s `705.5 Mbps`, **`SIRQ=0.0%`, `IRQ=0.0%`**, `+259.9 MB / +181,144 pkts` in HW |
+| **T3e** | 10 s soak + 30-flow churn + error audit | **PASS** | `884.2 MB @ 705.7 Mbps`, **`SIRQ=0.0%`, `IRQ=0.0%`**, churn `30/30` in `0.048 s`; `ethtool -S` all error/drop/DMA/FSE/bad/QMan counters `0`; cumulative `1.567 GB / 1,097,625 pkts` HW offloaded; `55–56 °C` |
+| **T4a** | QMan **CEETM HTB** egress (`200mbit`) | **PASS** | `hw-tc-offload on` auto-enabled & preserved by `vyos-1x-ceetm-hw-tc-offload.patch`; `54.8 MB / 36,258 pkts` offloaded, shaped to **`188.1 Mbps`** (`0` drops, `3.738 ms` avg RTT); restored to `926.1 Mbps` |
+| **T4b** | **FMan HW** ingress policer (`150mbit`) | **PASS** | `in_hw`, `Sent hardware 40663 pkt (dropped 4426)`, `Sent software 0 pkt`, capped to **`147.3 Mbps`** (98.2% accuracy) |
+| **T5** | ARMv8 CE + reversibility + cleanup | **PASS** | `453.9 MB/s` `AES-256-GCM`, `896.5 MB/s` `AES-128-CBC`; 5-port simultaneous engage/disengage (`0x08 0x0a 0x0b 0x0c 0x0d`); warm S0↔S1 `pcd-snapshot diff` = `[OK]`; `0` errors |
+
+### Default Performance & Low-Latency Configuration (Saved on Slot B)
+- **`/etc/udev/rules.d/99-dpaa1-offloads.rules`:** updated from `eth[0-4]` to `eth[0-5]` so `eth5` also gets `sg on gso on gro on`.
+- **`/etc/modules-load.d/vyos-nse3000.conf`:** loads `vrf` and `tcp_bbr` at boot.
+- **`/config/config.boot`:**
+  - `interfaces ethernet eth0..eth5 offload {ipv4, ipv6, sg, gso, gro}` (RPS kept off — FMan RSS already spreads kernel-path traffic across all 4 CPUs).
+  - `firewall flowtable FT` covering `eth0..eth5` with `offload hardware`, plus IPv4 and IPv6 `forward filter rule 10` offloading `established`/`related` to `FT`.
+  - Sysctls: `net.core.default_qdisc=fq`, `net.ipv4.tcp_congestion_control=bbr`, `net.core.rmem_max=16777216`, `net.core.wmem_max=16777216`, `net.core.netdev_max_backlog=16384`, `net.ipv4.tcp_rmem='4096 131072 16777216'`, `net.ipv4.tcp_wmem='4096 131072 16777216'`, `net.ipv4.tcp_fastopen=3`.
+- **`tuned` profile:** applied `tuned-adm profile network-latency` directly (persisted in `/etc/tuned/active_profile`). VyOS `set system option performance network-latency` fails on U-Boot LS1043A because `system_option.py` unconditionally updates `/run/live/persistence/boot/grub/grub.cfg`, which does not exist here.
+- **Diagnostics:**
+  - `caam-check` generalized to remove the LS1046A-only board gate (skips `SCFG`/`CCI-400` decode on LS1043A) and checks `dmesg` + `journalctl` + `ynl get-info` for FMan microcode so early-boot banners do not trigger false warnings.
+  - `fdo-check` updated with `fsl,ls1043a` 6-port map (`0x08`–`0x0d`) and combines `dmesg` + `journalctl` so `FMan PCD caps = 0x17` is detected reliably.
+
+### Front-Panel Cloud LED Daemon (`nse3000-ledd`)
+- [`boards/ls1043a/scripts/nse3000-ledd`](../boards/ls1043a/scripts/nse3000-ledd) + [`boards/ls1043a/systemd/nse3000-ledd.service`](../boards/ls1043a/systemd/nse3000-ledd.service) control **only** active-low bit `0x40` of PCA9555 (`i2c-0`, `0x20`, reg `2`) via strict read-modify-write (`0` = ON, `1` = OFF; verified `0xf5` ↔ `0xb5`).
+  - **Startup:** 3 quick blinks (100 ms ON/OFF).
+  - **Priority 1 — Error strobe (5 Hz, checked every 5 s):** thermal zone `>= 80 °C`, any `bman-err`/`qman-err`/`fman-err` IRQ `> 0`, `/sys/module/fdo` missing, `/sys/kernel/debug/fman_pcd/0/fe_arm` `Faulted ports:` != `(none)`, or any failed systemd unit.
+  - **Priority 2 — Traffic flicker (150 ms tick):** sums sysfs `rx_bytes + tx_bytes` on `eth0`–`eth5` plus in-process `YnlFamily('/usr/share/ynl/specs/fdo.yaml', '')` `get-port-stats` every 1.5 s (60 s retry backoff if unavailable) so purely FDO hardware-offloaded flows also flicker the LED.
+  - **Clean shutdown:** `SIGTERM`/`SIGINT` restores bit `0x40` to `1` (LED OFF).
+- Verified cold-boot persistence: `nse3000-ledd.service` `active`, `FAILED_COUNT=0`, `dmesg -l err,crit,alert,emerg` empty, `ping -c 30 -i 0.02 192.168.200.1` `30/30` (`0%` loss, `0.244/0.327/0.507 ms`, `mdev 0.046 ms`).
+
+---
+
+## 8. Open Items / Next Steps
 
 - [x] **6-port physical cable sweep:** All 6/6 RJ45 ports (`WAN1` `e4000`, `WAN2` `e6000`, `LAN0` `e0000`, `LAN1` `e2000`, `LAN2` `e8000`, `LAN3` `ea000`) physically verified at `1000Mb/s Full`, `0%` packet loss (`0.173–0.208 ms` avg RTT).
 - [x] **WAN1 & WAN2 RJ45 SFP fix & verification:** Fixed `RTL8211FS` 1000BASE-X combo-PHY bug (`185-realtek-rtl8211fs-1000basex-combo.patch`) and stock U-Boot `rgmii-txid` rewrite (`phy-mode = "rgmii-id"` in `fsl-ls1043a-nse3000.dts`); cold-boot verified on both `WAN1` (`i2c-3`, `eth2`, `733.7/816.7 Mbps`) and `WAN2` (`i2c-1`, `eth3`, `858.2/920.1 Mbps`) at `1000Mb/s Full`, `Port: FIBRE`, `0` `Err FD status`.
-- [x] **Hardware acceleration & log audit:** Verified CAAM Era 8 (`127` algos, `rng-caam`), ARMv8 CE (`439 MB/s` GCM / `897 MB/s` CBC), DPAA1 FMan/QMan/BMan, `qDMA`/`eDMA`, eMMC HS200, CPUfreq, thermals, and `0` failed systemd units.
+- [x] **Hardware acceleration & log audit:** Verified CAAM Era 8 (`127` algos, `rng-caam`), ARMv8 CE (`439–454 MB/s` GCM / `897 MB/s` CBC), DPAA1 FMan/QMan/BMan, `qDMA`/`eDMA`, eMMC HS200, CPUfreq, thermals, and `0` failed systemd units.
 - [x] **Pure-VyOS Dual A/B eMMC conversion:** Converted `mmcblk0p1` → `vyos-slot-a` (`2.0 GiB` backup/rollback), `mmcblk0p2` → `persistence` (`2.0 GiB` active), and `mmcblk0p3` → `vyos-data` (`3.22 GiB` at `/mnt/data`, `3.1G` free) with unified `boards/ls1043a/boot/boot.cmd` using `persistence-label=`; raw `0..64 MiB` bootloader/FMan/factory TLV untouched. Cold-boot verified on **both Slot A and Slot B** (`0` failed systemd units, **`0` kernel errors**, `eth3` SFP `1000Mb/s Full` `Port: FIBRE` on Slot A, `/mnt/data` mounted on both).
 - [x] **Disable unused `fman0_oh_0x6` (`port@86000`)** in `fsl-ls1043a-nse3000.dts` — `dmesg -l err,crit,alert,emerg` is now completely empty.
+- [x] **FDO `2.1.0` hardware offload + CEETM QoS + policer:** Verified on all 6 ports with user-supplied FMan `210.10.1` via early initramfs CPIO (`0.0%` SIRQ/IRQ, `1.567 GB` HW offloaded, `0` errors); `hw-tc-offload` persistence fixed for CEETM.
+- [x] **Default tuning, `caam-check` & Cloud LED daemon:** Saved `fq`+`bbr`+flowtable `FT`+`sg`/`gso`/`gro` (`eth0`–`eth5`)+`tuned` `network-latency`, generalized `caam-check` for LS1043A, fixed early-boot log detection in `caam-check`/`fdo-check`, and deployed `nse3000-ledd`.
 - [ ] **Optical SFP check (optional):** Optionally test a `1000BASE-SX/LX` optical SFP module.
 - [ ] **Guard `vyos-1x-029-arm64-hw-info.patch`** so non-Mono boards don't display `Hardware vendor: Mono`.
 - [ ] **Guard DWC3 patch `4006`** on `of_machine_is_compatible("fsl,ls1046a")` (or confirm quirks benefit LS1043A too).
-- [ ] **CI integration:** Wire `BOARD=ls1043a` into `bin/ci-*.sh` to produce native NSE 3000 artifacts (without `fdo.ko`, with `fsl-ls1043a-nse3000.dtb`, `fw_env.config`, `vyos-boot-confirm-ls1043a`).
-- [ ] **Optional research:** Evaluate whether LS1043A FMan v3L can load a newer microcode or support subset of FDO / PCD offload, and benchmark CEETM QoS + CAAM IPsec + VPP throughput.
+- [ ] **CI integration:** Wire `BOARD=ls1043a` into `bin/ci-*.sh` to produce native NSE 3000 artifacts (`fsl-ls1043a-nse3000.dtb`, `fw_env.config`, `vyos-boot-confirm-ls1043a`, `nse3000-ledd`).
 - [ ] **Optional OpenWrt dual-boot:** `boards/ls1043a/dtb/fsl-ls1043a-nse3000.dts` is mainline Linux 6.18 and directly reusable for OpenWrt `layerscape/armv8_64b`.
