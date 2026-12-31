@@ -120,3 +120,79 @@ def test_f291_currently_fences_port_recover_with_eopnotsupp():
     text = FIXUP_F291.read_text(encoding="utf-8")
     assert "fman_pcd_port_recover" in text
     assert "-EOPNOTSUPP" in text
+
+
+def _load(path: Path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _synthetic_kernel(tmp_path: Path, transform=None) -> Path:
+    source = (
+        "EXPORT_SYMBOL_GPL(fman_pcd_init);\n\n"
+        + _load(FIXUP_F291).RECOVERY_DISABLED
+        + "\nEXPORT_SYMBOL_GPL(fman_pcd_port_recover);\n"
+    )
+    if transform:
+        source = transform(source)
+    pcd = tmp_path / "linux/drivers/net/ethernet/freescale/fman/fman_pcd.c"
+    pcd.parent.mkdir(parents=True)
+    pcd.write_text(source)
+    return tmp_path / "linux"
+
+
+def _run_recover_harness(kernel: Path, work: Path):
+    import subprocess
+    import sys
+
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "bin/test-fman-port-recover.py"), str(kernel), str(work)],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+
+
+def test_f291_refusal_alone_has_no_recovery(tmp_path):
+    """The F-291 tree cannot recover at all, so the opt-in fault cases fail."""
+    result = _run_recover_harness(_synthetic_kernel(tmp_path), tmp_path / "work")
+    assert result.returncode != 0
+    assert "fman_pcd_port_recover_inject" in result.stderr or "no opt-in" in result.stderr
+
+
+def test_f356_recovery_fault_injection(tmp_path):
+    """F-356 on the F-291 tree: default off, owned and applicable only, fail-safe, read back."""
+    f356 = _load(REPO_ROOT / "bin/kernel-fixups/F_356.py")
+    assert f356.RECOVERY_DISABLED in _load(FIXUP_F291).RECOVERY_DISABLED
+    kernel = _synthetic_kernel(tmp_path, f356.transform_recover)
+    source = (kernel / f356.PCD).read_text()
+    assert f356.MARK in source and f356.RECOVERY_DISABLED not in source
+    result = _run_recover_harness(kernel, tmp_path / "work")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "fman_port_recover: OK" in result.stdout
+
+
+def test_f356_applies_once_to_every_file_and_refuses_partial_trees(tmp_path):
+    f356 = _load(REPO_ROOT / "bin/kernel-fixups/F_356.py")
+    sources = {f356.PCD: f356.INCLUDE_OLD + f356.RECOVERY_DISABLED + f356.DEBUGFS_OLD}
+    sources.update({rel: "".join(old for old, _new, _label in changes) for rel, changes in f356.EDITS.items()})
+    for rel, text in sources.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    f356.apply(tmp_path)
+    applied = {rel: (tmp_path / rel).read_text() for rel in sources}
+    assert all(f356.MARK in text for text in applied.values())
+    f356.apply(tmp_path)
+    assert {rel: (tmp_path / rel).read_text() for rel in sources} == applied
+
+    (tmp_path / f356.PORT_H).write_text(sources[f356.PORT_H])
+    with pytest.raises(ValueError, match="partial F-356"):
+        f356.apply(tmp_path)
+    for rel, text in sources.items():
+        (tmp_path / rel).write_text(text)
+    (tmp_path / f356.PORT_H).write_text("")
+    with pytest.raises(ValueError, match="expected one anchor, found 0"):
+        f356.apply(tmp_path)
+    assert (tmp_path / f356.PCD).read_text() == sources[f356.PCD], "a refused fixup must write nothing"

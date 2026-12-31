@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-FileCopyrightText: 2026 Miha Kralj
+version = 1
+
+# Imported, retired and reference trees (keep in step with .codacy.yml), then
+# lab and fixup-check scripts that never ship.
+exclude_patterns = [
+  "arch/**",
+  "bin/ask-vendor*",
+  "bin/m2-*",
+  "bin/opnsense-testrig-config.php",
+  "bin/owrt-testrig-config.sh",
+  "bin/test-*",
+  "bin/testrig*",
+  "bin/trex/**",
+  "bin/verify-1*",
+  "bin/wg-*",
+  "board/ynl/**",
+  "decomp/**",
+  "kernel/ask/**",
+  "plans/**",
+  "specs/**",
+]
+
+test_patterns = [
+  "data/vyos-1x-files/smoketest/**",
+  "data/vyos-1x-files/src/tests/**",
+  "data/vyos-1x-files/tests/**",
+  "kernel/fdo/oot-modules/fdo/tests/**",
+  "tests/**",
+]
+
+[[analyzers]]
+name = "python"
+enabled = true
+
+  [analyzers.meta]
+  runtime_version = "3.x.x"
+  max_line_length = 120
+
+[[analyzers]]
+name = "shell"
+enabled = true
+
+[[analyzers]]
+name = "cxx"
+enabled = true

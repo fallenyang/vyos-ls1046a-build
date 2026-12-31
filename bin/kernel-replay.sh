@@ -20,11 +20,15 @@ mkdir -p "$OUT" "$TARBALLS"
 OUT=$(cd "$OUT" && pwd)
 LOG="$OUT/replay-$KVER.log"
 
-tar_xz="$TARBALLS/linux-$KVER.tar.xz"
-[ -s "$tar_xz" ] || curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tar_xz" \
-    "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz"
+# cdn.kernel.org carries releases only; an -rc comes from the mainline tree, as in the build.
+url="https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz"
+if [[ $KVER == *-rc* ]]; then
+    url="https://git.kernel.org/torvalds/t/linux-$KVER.tar.gz"
+fi
+tarball="$TARBALLS/${url##*/}"
+[ -s "$tarball" ] || curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$tarball" "$url"
 rm -rf "$OUT/linux-$KVER" "$OUT/patches" "$OUT/tmp"
-tar -C "$OUT" -xJf "$tar_xz"
+tar -C "$OUT" -xf "$tarball"
 
 # Stage like bin/ci-setup-kernel.sh.
 mkdir -p "$OUT/patches/kernel" "$OUT/tmp"
@@ -32,6 +36,12 @@ cp "$VB_PATCHES"/0001-*.patch "$VB_PATCHES"/0003-*.patch "$OUT/patches/kernel/"
 grep -vE '^[[:space:]]*(#|$)' "$REPO/kernel/common/patches/board/series" |
     while read -r p; do cp "$REPO/kernel/common/patches/board/$p" "$OUT/patches/kernel/"; done
 cp "$REPO"/kernel/common/patches/fixes/*.patch "$OUT/patches/kernel/"
+# The routed VLAN PCP fix has one version per kernel series, as in ci-setup-kernel.sh.
+case "$KVER" in
+    6.18|6.18[.-]*) rm "$OUT/patches/kernel/181-nf-flow-offload-vlan-priority-7x.patch" ;;
+    7.[34]|7.[34][.-]*) rm "$OUT/patches/kernel/180-nf-flow-offload-vlan-ingress-priority.patch" ;;
+    *) echo "kernel-replay: no validated routed VLAN PCP patch for $KVER" >&2; exit 1 ;;
+esac
 cp -a "$REPO/kernel/common/files" "$OUT/patches/files"
 
 # The REPLACEMENT string, with Python escape processing, is the shell block CI runs.

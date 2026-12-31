@@ -1,12 +1,11 @@
 """Host ASan/UBSan + source-contract test for wireguard/fastpath.c audit fixes."""
 
-from pathlib import Path
 import re
 import subprocess
 import tempfile
+from pathlib import Path
 
 import pytest
-
 
 pytestmark = pytest.mark.host
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,6 +81,19 @@ def test_wgfp_fastpath_outer_and_down_guards():
 
     refresh = _extract_fn(src, "wgfp_pst_refresh")
     assert "netif_running(pst->wgdev)" in refresh, "wgfp_pst_refresh must drop template when wgdev down"
+    assert "spin_lock_bh(&wgfp_flows_lock)" in refresh and "wgfp_fenced_locked(" in refresh, (
+        "wgfp_pst_refresh must serialize pst->tmpl swap under wgfp_flows_lock and honor fence"
+    )
+
+    revoke = _extract_fn(src, "wgfp_revoke_scope")
+    assert "mutex_lock(&wgfp_lab_lock)" in revoke and "mutex_unlock(&wgfp_lab_lock)" in revoke, (
+        "wgfp_revoke_scope must serialize with wgfp_stop_work_fn / wgfp_peer_stop via wgfp_lab_lock"
+    )
+    assert revoke.count("wgfp_bind_raise_min_obs_locked(") >= 2
+    reap = _extract_fn(src, "wgfp_psts_reap")
+    assert "wgfp_bind_raise_min_obs_locked(" in reap
+    pst_get = _extract_fn(src, "wgfp_pst_get_locked")
+    assert "wgfp_bind_min_obs_locked(wgdev)" in pst_get
 
     nd_ev = _extract_fn(src, "wgfp_netdev_event")
     assert "NETDEV_DOWN" in nd_ev and "wgfp_refresh_psts()" in nd_ev
@@ -99,3 +111,32 @@ def test_wgfp_fastpath_outer_and_down_guards():
         "fastpath.c control work must use wgfp_ctrl_wq, not nice-0 system_wq"
     )
     assert "system_wq" not in code, "fastpath.c must not queue control work on system_wq"
+
+
+def test_wgfp_transmit_respects_software_egress():
+    """Direct transmit skips qdiscs and egress filters, so any on the path wins."""
+    src = FASTPATH_C.read_text()
+    soft = _extract_fn(src, "wgfp_tx_path_soft")
+    for dev in ("pst->wgdev->ifindex", "out->ifindex", "path->vlan_ifindex", "path->phys_ifindex"):
+        assert f"dpaa_wgfp_egress_soft({dev})" in soft, dev
+    for name in ("wgfp_tmpl4", "wgfp_tmpl6"):
+        body = _extract_fn(src, name)
+        assert body.index("wgfp_tx_path_soft(pst, ") < body.index("dpaa_wgfp_egress(phys_dev)"), name
+    hook = src[src.index("static unsigned int wgfp_rflow_hook("):]
+    assert "dpaa_wgfp_egress_soft(out->ifindex)" in hook[:hook.index("kzalloc(")]
+    fdo = ROOT / "kernel/fdo/oot-modules/fdo"
+    scan = (fdo / "fdo_flow_offload.c").read_text()
+    assert '"wireguard"' in scan and "(void)dpaa_wgfp_port_quiesce(dev);" in scan
+    # Receive offload does not depend on the egress side of the port.
+    policy = (fdo / "fdo_hw.c").read_text()
+    family = policy[policy.index("static u8 fdo_hw_wgfp_family("):]
+    assert "soft_qdisc" not in family[:family.index("\n}\n")]
+
+
+def test_wgfp_stacked_vlan_gates_receive_only():
+    src = FASTPATH_C.read_text()
+    assert _extract_fn(src, "wgfp_resolve_l2_path").count("vlan_stacked = wgfp_vlan_stacked(") == 2
+    assert "!path.vlan_stacked" in _extract_fn(src, "wgfp_pst_rx_sync")
+    assert "vlan_stacked" not in _extract_fn(src, "wgfp_tmpl4")
+    event = _extract_fn(src, "wgfp_netdev_event")
+    assert event.index("NETDEV_CHANGEUPPER") < event.index("wgfp_refresh_psts();")

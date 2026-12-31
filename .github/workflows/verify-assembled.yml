@@ -12,17 +12,18 @@ name: Pre-compile assembled source verification
 #   3. start-vm + verify (self-hosted ARM64-runner2):
 #        - Assembles complete post-patch source trees (linux + fdo.ko, vyos-1x, vyos-build)
 #        - ShellCheck, Ruff, Semgrep CE (--baseline-commit + .semgrep/ls1046a.yaml),
-#          VyOS config.boot & stacked XML schema checks, CodeRabbit CLI delta review
+#          VyOS config.boot & stacked XML schema checks, CodeRabbit release review
 #        - SonarQube Cloud US secretless OIDC analysis (CFamily compile_commands.json +
 #          Python/Shell + external SARIF import)
-#   4. notify (ubuntu-24.04, always):
+#   4. codacy (ubuntu-24.04, advisory): uploads tracked-file coverage and local findings.
+#   5. notify (ubuntu-24.04, always):
 #        - Aggregates job outcomes, SARIF counts, the run's Sonar gate, live project metrics, and
 #          GitHub Code Scanning alerts into a Discord CI verdict card.
 #
 # Results appear in:
 #   1. Actions Run "Summary" tab ($GITHUB_STEP_SUMMARY)
 #   2. GitHub Security -> Code scanning tab (per-sensor SARIF uploads)
-#   3. SonarQube Cloud dashboard (https://sonarqube.us/dashboard?id=mihakralj_vyos-ls1046a-build)
+#   3. SonarQube Cloud dashboard (sonarqube.us, project vars.SONAR_PROJECT_KEY)
 #   4. Downloadable `verify-report-*` workflow artifact & Discord CI channel
 
 on:
@@ -38,7 +39,7 @@ on:
   workflow_dispatch:
     inputs:
       coderabbit:
-        description: 'Run CodeRabbit CLI delta review against baseline (uses secrets.CODERABBIT_KEY)'
+        description: 'Run the CodeRabbit release review of this repo, patches included (one free review, login on the build machine)'
         type: boolean
         default: false
       sonarcloud:
@@ -62,6 +63,9 @@ permissions:
   contents: read
 
 env:
+  # Repository variables override these after a SonarQube project move.
+  SONAR_ORGANIZATION: ${{ vars.SONAR_ORGANIZATION || 'vyview' }}
+  SONAR_PROJECT_KEY: ${{ vars.SONAR_PROJECT_KEY || 'mihakralj_vyos-ls1046a-build' }}
   SONAR_REQUESTED: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.sonarcloud) }}
 
 concurrency:
@@ -95,12 +99,17 @@ jobs:
         run: |
           mkdir -p work/scan
           gitleaks_ver="8.24.2"
+          gitleaks_sha256="fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+          tmp_gl="$(mktemp -d)"
           curl --proto '=https' --tlsv1.2 -fsSL \
             "https://github.com/gitleaks/gitleaks/releases/download/v${gitleaks_ver}/gitleaks_${gitleaks_ver}_linux_x64.tar.gz" \
-            | tar -xz -C /usr/local/bin gitleaks
+            -o "${tmp_gl}/gitleaks.tar.gz"
+          echo "${gitleaks_sha256}  ${tmp_gl}/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp_gl}/gitleaks.tar.gz" -C /usr/local/bin gitleaks
+          rm -rf "${tmp_gl}"
+          rc=0
           gitleaks detect --no-git --redact --config .gitleaks.toml \
-            --report-format sarif --report-path work/scan/gitleaks.sarif
-          rc=$?
+            --report-format sarif --report-path work/scan/gitleaks.sarif || rc=$?
           if [[ -f work/scan/gitleaks.sarif ]]; then
             # Gitleaks can emit endColumn=0 on multiline matches, which GitHub Code Scanning rejects.
             jq '(.runs[]?.results[]?.locations[]?.physicalLocation?.region? // empty) |= (if (.endColumn? != null and .endColumn < 1) then .endColumn = 1 else . end)' \
@@ -138,21 +147,23 @@ jobs:
         run: |
           mkdir -p work/scan
           python3 -m venv /tmp/semgrep-venv
-          /tmp/semgrep-venv/bin/pip install --quiet semgrep
+          /tmp/semgrep-venv/bin/pip install --quiet --no-deps --require-hashes -r .github/requirements/verify-tools.txt
+          rc=0
           if [[ -n "${SEMGREP_APP_TOKEN}" ]]; then
-            /tmp/semgrep-venv/bin/semgrep ci --sarif --output work/scan/semgrep-ci.sarif
+            /tmp/semgrep-venv/bin/semgrep ci --sarif --output work/scan/semgrep-ci.sarif || rc=$?
           else
             /tmp/semgrep-venv/bin/semgrep scan \
               --config p/github-actions \
               --config p/owasp-top-ten \
               --sarif --output work/scan/semgrep-ci.sarif \
-              --error
+              --error || rc=$?
           fi
           if [[ -f work/scan/semgrep-ci.sarif ]]; then
             jq '.runs[].results |= map(select((.suppressions // []) | length == 0))' \
               work/scan/semgrep-ci.sarif > work/scan/semgrep-ci.sarif.tmp
             mv work/scan/semgrep-ci.sarif.tmp work/scan/semgrep-ci.sarif
           fi
+          exit "$rc"
 
       - name: Upload Semgrep Cloud/Security SARIF
         if: always() && hashFiles('work/scan/semgrep-ci.sarif') != ''
@@ -267,7 +278,7 @@ jobs:
 
       - name: Azure Login
         if: steps.probe.outputs.online != 'true'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
@@ -314,6 +325,7 @@ jobs:
     outputs:
       sonar-status: ${{ steps.sonar_gate.outputs.status }}
       sonar-coverage: ${{ steps.sonar_gate.outputs.coverage }}
+      codacy-ready: ${{ steps.host_coverage.outcome == 'success' && steps.verify_report.outcome == 'success' }}
     steps:
       - name: Reset workspace ownership and stale git hooks (self-hosted)
         run: |
@@ -322,7 +334,7 @@ jobs:
             rm -rf "$GITHUB_WORKSPACE/.git/hooks" 2>/dev/null || true
           fi
 
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           lfs: true
@@ -348,7 +360,6 @@ jobs:
       - name: Assemble final post-patch sources and run verification suite
         id: assembled_verify
         env:
-          CODERABBIT_KEY: ${{ secrets.CODERABBIT_KEY }}
           WANT_CR: ${{ github.event_name == 'workflow_dispatch' && inputs.coderabbit }}
           INPUT_BASELINE: ${{ inputs.baseline_ref }}
           INPUT_PINNED: ${{ inputs.pinned }}
@@ -376,16 +387,18 @@ jobs:
             ARGS+=(--baseline-ref "$INPUT_BASELINE")
           fi
           if [[ "$WANT_CR" == "true" ]]; then
-            env -u CODERABBIT_KEY sh bin/ci-install-coderabbit.sh
+            sh bin/ci-install-coderabbit.sh
             ARGS+=(--require-coderabbit)
           fi
           bash bin/verify-assembled.sh "${ARGS[@]}"
 
       - name: Measure host test coverage for SonarQube
+        id: host_coverage
         if: env.SONAR_REQUESTED == 'true'
         env:
           COVERAGE_FILE: ${{ github.workspace }}/work/verify-report/.coverage
           HOST_C_COVERAGE_DIR: ${{ github.workspace }}/work/verify-report
+          KERNEL_TREE: ${{ github.workspace }}/work/assembled/linux
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
         run: |
           venv=$(mktemp -d)
@@ -399,14 +412,26 @@ jobs:
           "$python" -m coverage run -m pytest -c /dev/null --rootdir="$PWD" \
             --noconftest -p no:cacheprovider \
             -o markers='host: runs without the physical bench' \
-            tests/test_system_acceleration_cli.py tests/test_crypto_inventory.py \
+            tests/test_system_acceleration_cli.py tests/test_capability_schema.py tests/test_crypto_inventory.py \
             tests/test_release_channel.py tests/xdp_rxcap_cli.py \
             tests/test_f350_f351_w3_x3.py tests/fdo_align.py tests/fdo_vlan_egress.py \
-            tests/fdo_telemetry.py tests/test_hardware_diagnostics.py \
+            tests/test_f344_sec_policer.py::test_plcr_destroy_all_retains_uncertain_profiles \
+            tests/test_f352_punt_plcr.py::test_fman_release_lifecycle_invariant_is_applied \
+            tests/fdo_hw_disengage.py tests/fdo_telemetry.py tests/test_hardware_diagnostics.py \
             tests/test_mcp_error_handling.py tests/test_ci_sonar_gate.py tests/test_ci_sonar_badges.py \
             tests/test_ci_coderabbit_install.py tests/test_ci_coderabbit_review.py \
-            tests/test_ci_coverage_report.py tests/test_ci_scanner_notification.py \
-            tests/test_factory_ssh.py
+            tests/test_ci_coverage_report.py tests/test_ci_codacy_report.py tests/test_ci_scanner_notification.py tests/test_ci_scanner_health.py tests/test_patch_replay.py tests/test_clone_kernel.py tests/test_repo_move.py \
+            tests/test_factory_ssh.py tests/test_dco_check.py \
+            tests/vpn_headscale.py tests/vpn_tailscale.py tests/wgfp_cli.py tests/test_vpn_commands.py tests/test_vpn_packages.py \
+            tests/wireguard_fastpath_rx.py tests/wgfp_p6.py tests/wgfp_flow_teardown.py tests/test_wgfp_fastpath_audit.py tests/test_fdo_fastpath_holdoffs.py \
+            tests/frontier_telemetry_collector.py tests/test_perf_ingest.py tests/test_dpkg_sbom.py \
+            tests/test_offload_follows_port.py tests/test_milestone1_gates.py \
+            tests/test_mlkem_vectors.py tests/test_w3_5_multicast.py tests/fman_port_recover_offset.py \
+            tests/test_f353_dpaa_counters.py tests/test_f354_dscp_pcp_owner.py tests/test_f355_mc_replicate.py \
+            tests/test_f357_natpt.py tests/test_f358_tunnel_insert.py tests/test_f359_nft_commits.py \
+            tests/test_release_candidates.py tests/test_release_shadow.py \
+            tests/test_release_main_scan.py tests/test_release_prepare.py \
+            tests/test_release_publish.py tests/test_release_stamp.py
           "$python" -m coverage run -m pytest -c /dev/null --rootdir="$PWD" \
             --noconftest -p no:cacheprovider -o "pythonpath=$PWD/data/vyos-1x-files/python" \
             -k 'test_parse or test_offline_withdrawal or test_offline_rollback' \
@@ -416,7 +441,11 @@ jobs:
           "$python" bin/ci-check-coverage.py "$PWD" \
             work/verify-report/python-coverage.xml \
             work/verify-report/fdo_align-coverage.xml \
-            work/verify-report/fdo_flow_offload-coverage.xml
+            work/verify-report/fdo_flow_offload-coverage.xml \
+            work/verify-report/fdo_hw-coverage.xml \
+            work/verify-report/fdo_mc_core-coverage.xml \
+            work/verify-report/fman_pcd_plcr-coverage.xml \
+            work/verify-report/mlkem-coverage.xml
 
       - name: Authenticate with SonarQube Cloud via OIDC (secretless)
         id: sonar_auth
@@ -431,13 +460,13 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9
         with:
           args: >
-            -Dsonar.organization=${{ steps.sonar_auth.outputs.organization || 'mihakralj' }}
-            -Dsonar.projectKey=${{ steps.sonar_auth.outputs.project-key || 'mihakralj_vyos-ls1046a-build' }}
+            -Dsonar.organization=${{ steps.sonar_auth.outputs.organization || env.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ steps.sonar_auth.outputs.project-key || env.SONAR_PROJECT_KEY }}
             -Dsonar.sources=bin,board,data/hooks,data/vyos-1x-files,kernel/common/files,kernel/common/scripts,kernel/fdo/oot-modules/fdo,work/sonar-staged
             -Dsonar.cfamily.compile-commands=work/sonar-staged/compile_commands.json
             -Dsonar.scanner.metadataFilePath=${{ runner.temp }}/sonar-${{ github.run_id }}-${{ github.run_attempt }}.txt
             -Dsonar.python.coverage.reportPaths=work/verify-report/python-coverage.xml
-            -Dsonar.coverageReportPaths=work/verify-report/fdo_align-coverage.xml,work/verify-report/fdo_flow_offload-coverage.xml
+            -Dsonar.coverageReportPaths=work/verify-report/fdo_align-coverage.xml,work/verify-report/fdo_flow_offload-coverage.xml,work/verify-report/fdo_hw-coverage.xml,work/verify-report/fdo_mc_core-coverage.xml,work/verify-report/fman_pcd_plcr-coverage.xml,work/verify-report/mlkem-coverage.xml
             -Dsonar.sarifReportPaths=work/verify-report/sonar.sarif
 
       - name: Read the quality gate for this Sonar analysis
@@ -459,7 +488,7 @@ jobs:
           {
             echo ""
             echo "> [!WARNING]"
-            echo "> **SonarQube Cloud CI scan failed** (auth=\`${AUTH_OUTCOME}\`, scan=\`${SCAN_OUTCOME}\`). Verify Secretless Analysis is enabled in Organization Settings and **Automatic Analysis is turned OFF** under \`Project -> Administration -> Analysis Method\` on https://sonarqube.us/project/analysis_method?id=mihakralj_vyos-ls1046a-build."
+            echo "> **SonarQube Cloud CI scan failed** (auth=\`${AUTH_OUTCOME}\`, scan=\`${SCAN_OUTCOME}\`). Verify Secretless Analysis is enabled in Organization Settings and **Automatic Analysis is turned OFF** under \`Project -> Administration -> Analysis Method\` on https://sonarqube.us/project/analysis_method?id=${SONAR_PROJECT_KEY}."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload SARIF to GitHub Security -> Code Scanning
@@ -470,6 +499,7 @@ jobs:
           category: precompile-assembled-${{ github.ref_name }}
 
       - name: Upload verification report artifact
+        id: verify_report
         if: always() && hashFiles('work/verify-report/summary.md') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -489,6 +519,136 @@ jobs:
             exit 1
           fi
 
+  codacy:
+    name: Codacy uploads (advisory)
+    needs: verify
+    if: >-
+      !cancelled() && !github.event.repository.fork &&
+      github.ref == 'refs/heads/main' && needs.verify.outputs.codacy-ready == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    continue-on-error: true
+    timeout-minutes: 8
+    steps:
+      - name: Select Codacy credentials
+        id: credentials
+        env:
+          CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
+          CODACY_API_TOKEN: ${{ secrets.CODACY_API_TOKEN }}
+        run: |
+          if [[ -n "$CODACY_PROJECT_TOKEN" ]]; then
+            echo 'auth=repository' >> "$GITHUB_OUTPUT"
+          elif [[ -n "$CODACY_API_TOKEN" ]]; then
+            echo 'auth=account' >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.credentials.outputs.auth != ''
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: steps.credentials.outputs.auth != ''
+        with:
+          name: verify-report-${{ github.ref_name }}-${{ github.run_number }}
+          path: ${{ runner.temp }}/verify-report
+
+      - name: Prepare tracked-file reports
+        id: prepare
+        if: steps.credentials.outputs.auth != ''
+        run: |
+          venv="$RUNNER_TEMP/codacy-venv"
+          python3 -m venv "$venv"
+          printf '%s\n' 'defusedxml==0.7.1 --hash=sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61' \
+            > "$RUNNER_TEMP/codacy-requirements.txt"
+          "$venv/bin/pip" install --quiet --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/codacy-requirements.txt"
+          "$venv/bin/python" bin/ci-codacy-report.py "$RUNNER_TEMP/verify-report" "$RUNNER_TEMP/codacy-reports"
+
+      - name: Install pinned Codacy Coverage Reporter
+        id: coverage_tool
+        if: steps.prepare.outcome == 'success'
+        continue-on-error: true
+        run: |
+          reporter="$RUNNER_TEMP/codacy-coverage-reporter"
+          curl --fail --silent --show-error --location --max-time 60 \
+            --output "$reporter" \
+            https://github.com/codacy/codacy-coverage-reporter/releases/download/14.1.4/codacy-coverage-reporter-linux
+          printf '%s  %s\n' b3f557fe5217308df9fc0829bbca4ce211d3f62daef0a5203a9768b63ca1b70f "$reporter" | sha256sum --check
+          chmod u+x "$reporter"
+
+      - name: Upload Python and C line coverage to Codacy
+        id: coverage
+        if: steps.coverage_tool.outcome == 'success'
+        continue-on-error: true
+        env:
+          CODACY_PROJECT_TOKEN: ${{ steps.credentials.outputs.auth == 'repository' && secrets.CODACY_PROJECT_TOKEN || '' }}
+          CODACY_API_TOKEN: ${{ steps.credentials.outputs.auth == 'account' && secrets.CODACY_API_TOKEN || '' }}
+          CODACY_ORGANIZATION_PROVIDER: gh
+          CODACY_USERNAME: ${{ github.repository_owner }}
+          CODACY_PROJECT_NAME: ${{ github.event.repository.name }}
+        run: |
+          # An empty token variable is an error for the Codacy tools, not an unset one.
+          [[ -n "$CODACY_PROJECT_TOKEN" ]] || unset CODACY_PROJECT_TOKEN
+          [[ -n "$CODACY_API_TOKEN" ]] || unset CODACY_API_TOKEN
+          timeout 90s "$RUNNER_TEMP/codacy-coverage-reporter" report --commit-uuid "$GITHUB_SHA" \
+            -r "$RUNNER_TEMP/codacy-reports/python.lcov" -r "$RUNNER_TEMP/codacy-reports/c.lcov"
+
+      - name: Install pinned Codacy Analysis CLI
+        id: analysis_tool
+        if: steps.prepare.outcome == 'success'
+        continue-on-error: true
+        run: |
+          timeout 120s npm install --prefix "$RUNNER_TEMP/codacy-cli" \
+            --ignore-scripts --no-audit --no-fund @codacy/analysis-cli@0.37.0
+
+      - name: Upload ShellCheck and Ruff findings to Codacy
+        id: analysis
+        if: steps.analysis_tool.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          CODACY_PROJECT_TOKEN: ${{ steps.credentials.outputs.auth == 'repository' && secrets.CODACY_PROJECT_TOKEN || '' }}
+          CODACY_API_TOKEN: ${{ steps.credentials.outputs.auth == 'account' && secrets.CODACY_API_TOKEN || '' }}
+        run: |
+          # An empty token variable is an error for the Codacy tools, not an unset one.
+          [[ -n "$CODACY_PROJECT_TOKEN" ]] || unset CODACY_PROJECT_TOKEN
+          [[ -n "$CODACY_API_TOKEN" ]] || unset CODACY_API_TOKEN
+          repo=()
+          if [[ -n "${CODACY_API_TOKEN:-}" ]]; then
+            repo=(--repository gh "$GITHUB_REPOSITORY_OWNER" "${GITHUB_REPOSITORY#*/}")
+          fi
+          log="$RUNNER_TEMP/codacy-analysis-upload.log"
+          timeout 90s "$RUNNER_TEMP/codacy-cli/node_modules/.bin/codacy-analysis" \
+            upload "$RUNNER_TEMP/codacy-reports/analysis.sarif" --commit "$GITHUB_SHA" "${repo[@]}" | tee "$log"
+          # The pinned CLI exits zero even when Codacy does not confirm finalization.
+          if grep -Fq 'finalization did not confirm' "$log"; then
+            echo '::warning::Codacy did not confirm completion of the local analysis upload.'
+            exit 1
+          fi
+
+      - name: Summarize advisory Codacy uploads
+        if: always()
+        env:
+          CODACY_AUTH: ${{ steps.credentials.outputs.auth }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          COVERAGE_TOOL_OUTCOME: ${{ steps.coverage_tool.outcome }}
+          COVERAGE_OUTCOME: ${{ steps.coverage.outcome }}
+          ANALYSIS_TOOL_OUTCOME: ${{ steps.analysis_tool.outcome }}
+          ANALYSIS_OUTCOME: ${{ steps.analysis.outcome }}
+        run: |
+          {
+            echo '### Codacy (advisory)'
+            if [[ -z "$CODACY_AUTH" ]]; then
+              echo 'Skipped: neither CODACY_PROJECT_TOKEN nor CODACY_API_TOKEN is configured.'
+            else
+              printf -- '- Authentication: %s token\n' "$CODACY_AUTH"
+              printf -- '- Report preparation: %s\n' "$PREPARE_OUTCOME"
+              printf -- '- Coverage upload: %s (reporter setup: %s)\n' "$COVERAGE_OUTCOME" "$COVERAGE_TOOL_OUTCOME"
+              printf -- '- Local findings upload: %s (CLI setup: %s)\n' "$ANALYSIS_OUTCOME" "$ANALYSIS_TOOL_OUTCOME"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   notify:
     name: Discord CI Verdict
     needs: [repo-security, codeql, verify]
@@ -497,14 +657,21 @@ jobs:
     permissions:
       actions: read
       contents: read
-      models: read
+      copilot-requests: write
       security-events: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: bin/ci-sonar-badges.py
+          sparse-checkout: |
+            bin/ci-ai-complete.sh
+            bin/ci-install-copilot.sh
+            bin/ci-sonar-badges.py
           sparse-checkout-cone-mode: false
+
+      - name: Install Copilot CLI
+        continue-on-error: true
+        run: bin/ci-install-copilot.sh
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -552,6 +719,7 @@ jobs:
           import json
           import os
           import re
+          import subprocess
           import sys
           import urllib.error
           import urllib.parse
@@ -568,9 +736,9 @@ jobs:
           run_url = f"https://github.com/{repo}/actions/runs/{run_id}"
           commit_url = f"https://github.com/{repo}/commit/{sha}"
           security_url = f"https://github.com/{repo}/security/code-scanning"
-          sonar_url = "https://sonarqube.us/dashboard?id=mihakralj_vyos-ls1046a-build"
+          sonar_url = "https://sonarqube.us/dashboard?id=" + os.environ["SONAR_PROJECT_KEY"]
           semgrep_query = urllib.parse.urlencode({"repo": repo, "ref": f"refs/heads/{ref_name}"})
-          semgrep_url = f"https://semgrep.dev/orgs/vyos-ls1046a/findings?{semgrep_query}"
+          semgrep_url = f"https://semgrep.dev/orgs/hw-offload/findings?{semgrep_query}"
           dashboards_value = f"[Code Scanning]({security_url}) · [SonarQube US]({sonar_url}) · [Semgrep Cloud]({semgrep_url}) · [Run #{run_number}]({run_url})"
 
           def read_text_file(path_str: str) -> str:
@@ -584,6 +752,45 @@ jobs:
 
           def trunc(text: str, limit: int = 1024) -> str:
               return text[: limit - 1] + "…" if len(text) > limit else text
+
+          def coderabbit_review(review: dict, findings: list) -> str:
+              """Verdict, decision and the worst suggestions of this run's CodeRabbit review."""
+              status = review.get("status", "n/a")
+              if status == "skipped":
+                  return "Not run. This review runs only on request, once per release."
+              if status == "n/a":
+                  return "No report: the scan stopped before it wrote its results."
+              if status != "ran":
+                  notes = [target.get("note") for target in review.get("targets") or []]
+                  reason = next((note for note in notes if note), "") or review.get("reason") or "no report"
+                  return f"⚠️ **No verdict:** review `{status}` ({trunc(reason, 200)})\n**Decision:** run the review again."
+              order = ("critical", "major", "minor", "trivial", "info")
+              rows = []
+              for item in findings:
+                  if item.get("tool") == "CodeRabbit":
+                      level = str(item.get("rule", "")).removeprefix("CR-").lower()
+                      rows.append((order.index(level) if level in order else len(order), level or "info", item))
+              rows.sort(key=lambda row: row[0])
+              if not rows:
+                  return "✅ **No findings**\n**Decision:** nothing to do."
+              levels = [row[1] for row in rows]
+              summary = ", ".join(f"{levels.count(level)} {level}" for level in dict.fromkeys(levels))
+              serious = sum(level in ("critical", "major") for level in levels)
+              decision = (
+                  f"fix or dismiss the {serious} critical/major before a release."
+                  if serious else "does not block a release; fix what is worth it."
+              )
+              lines = [f"{'❌' if serious else '⚠️'} **{summary}**", f"**Decision:** {decision}"]
+              for _, level, item in rows[:4]:
+                  place = f"{item.get('origin_repo_path') or item.get('file')}:{item.get('origin_line') or item.get('line')}"
+                  if item.get("tree") in ("linux", "vyos-1x") and item.get("origin_line") != item.get("line"):
+                      # Patched code has no line of its own in this repository.
+                      place = f"{item['tree']}/{item.get('file')}:{item.get('line')}"
+                  message = " ".join(str(item.get("message", "")).split())
+                  lines.append(f"• **{level}** `{trunc(place, 80)}` {trunc(message, 100)}")
+              if len(rows) > 4:
+                  lines.append(f"• …and {len(rows) - 4} more in the run report")
+              return "\n".join(lines)
 
           class NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -684,33 +891,23 @@ jobs:
               return "\n".join(picked[-80:])[-limit:]
 
           def ai_call(system_prompt: str, user_prompt: str, max_tokens: int = 240) -> str:
+              # Copilot CLI via bin/ci-ai-complete.sh; any failure yields "".
               if not user_prompt.strip():
                   return ""
-              body = json.dumps({
-                  "model": "openai/gpt-4o-mini",
-                  "temperature": 0.2,
-                  "max_tokens": max_tokens,
-                  "messages": [
-                      {"role": "system", "content": system_prompt},
-                      {"role": "user", "content": user_prompt[:12000]},
-                  ],
-              }).encode("utf-8")
-              req = urllib.request.Request(
-                  "https://models.github.ai/inference/chat/completions",
-                  data=body,
-                  headers={
-                      "Authorization": f"Bearer {token}",
-                      "Content-Type": "application/json",
-                      "Accept": "application/vnd.github+json",
-                  },
-                  method="POST",
-              )
               try:
-                  with urllib.request.urlopen(req, timeout=25) as resp:
-                      data = json.loads(resp.read().decode("utf-8"))
-                  return (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
-              except Exception:
+                  result = subprocess.run(
+                      ["bin/ci-ai-complete.sh"],
+                      input=f"{system_prompt}\n\n{user_prompt[:12000]}",
+                      capture_output=True,
+                      text=True,
+                      timeout=300,
+                      env={**os.environ, "AI_MAX_TOKENS": str(max_tokens)},
+                      check=False,
+                  )
+              except (OSError, subprocess.SubprocessError):
                   return ""
+              sys.stderr.write(result.stderr)
+              return result.stdout.strip() if result.returncode == 0 else ""
 
           try:
               jobs = json.loads(
@@ -768,13 +965,16 @@ jobs:
           v_counts = {}
           v_errs = v_warns = 0
           cr_status = "n/a"
+          cr_review = coderabbit_review({}, [])
           if verify_json_path.is_file():
               try:
                   vdata = json.loads(verify_json_path.read_text(encoding="utf-8"))
                   v_counts = vdata.get("counts") or {}
                   v_errs = int(vdata.get("total_errors") or 0)
                   v_warns = int(vdata.get("total_warnings") or 0)
-                  cr_status = (vdata.get("coderabbit") or {}).get("status", "n/a")
+                  cr_report = vdata.get("coderabbit") or {}
+                  cr_status = cr_report.get("status", "n/a")
+                  cr_review = coderabbit_review(cr_report, vdata.get("findings") or [])
               except Exception:
                   pass
 
@@ -787,7 +987,9 @@ jobs:
 
           sonar_requested = os.environ["SONAR_REQUESTED"] == "true"
           sonar_status = os.environ["SONAR_STATUS"]
-          sonar_gate = sonar_status or ("unavailable" if sonar_requested else "skipped")
+          sonar_gate = sonar_status or (
+              "unavailable" if sonar_requested else "not requested" if ref_name == "main" else "not run (main only)"
+          )
           sonar_coverage = os.environ["SONAR_COVERAGE"]
           sonar_run_line = f"• **Sonar gate (this run):** `{sonar_gate}`"
           if sonar_coverage:
@@ -811,14 +1013,14 @@ jobs:
               cs_line = f"• **Code Scanning ({ref_name}):** `{cs_label}` open (`{cs_high_eff}` high/error in top 100)"
 
           metrics_lines = [
-              f"• **Assembled Gate:** `{v_errs}` err / `{v_warns}` warn — ShellCheck `{fmt_tool('ShellCheck')}` · Ruff `{fmt_tool('Ruff')}` · Semgrep `{fmt_tool('Semgrep')}` · VyOS `{fmt_tool('VyOS-Sanity')}` · CodeRabbit `{fmt_tool('CodeRabbit')}` (`{cr_status}`)",
+              f"• **Assembled Gate:** `{v_errs}` err / `{v_warns}` warn — ShellCheck `{fmt_tool('ShellCheck')}` · Ruff `{fmt_tool('Ruff')}` · Semgrep `{fmt_tool('Semgrep')}` · VyOS `{fmt_tool('VyOS-Sanity')}` · CodeRabbit `{fmt_tool('CodeRabbit')}`",
               f"• **Repo Security:** Gitleaks `{gl_total}` · Semgrep Cloud `{sg_ci_total}` (`{sg_ci_err}`e/`{sg_ci_warn}`w)"
               + (f" · Advisory alerts: `{advisory_notes}`" if advisory_notes else ""),
               sonar_run_line,
               cs_line,
           ]
           metrics_block = "\n".join(metrics_lines)
-          ai_metrics = metrics_block + "\n" + sonar_context
+          ai_metrics = metrics_block + "\n" + sonar_context + "\n• CodeRabbit: " + cr_review.splitlines()[0]
 
           has_open_risks = (
               v_errs > 0
@@ -827,14 +1029,16 @@ jobs:
               or sg_ci_err > 0
               or sg_ci_warn > 0
               or bool(advisory_notes)
-              or (sonar_total.isdigit() and int(sonar_total) > 0)
+              or (ref_name == "main" and sonar_total.isdigit() and int(sonar_total) > 0)
               or bool(cs_count)
               or cs_plus
           )
+          # Sonar analyses only main, and CodeRabbit runs only on dispatch:
+          # a scan that was not requested is not missing evidence.
           incomplete = (
-              sonar_gate in ("unavailable", "skipped", "NONE")
-              or cr_status != "ran"
-              or not sonar_total.isdigit() or cs_count is None
+              (sonar_requested and (sonar_gate in ("unavailable", "skipped", "NONE") or not sonar_total.isdigit()))
+              or cr_status not in ("ran", "skipped")
+              or cs_count is None
           )
 
           footer_time = datetime.datetime.now(datetime.timezone.utc).strftime("%B %-d, %Y %-I:%M %p UTC")
@@ -853,6 +1057,7 @@ jobs:
                   {"name": "Sonar Gate", "value": f"`{sonar_gate}`", "inline": True},
                   {"name": "Failed jobs & sensors", "value": trunc("\n".join(failed_lines)), "inline": False},
                   {"name": "Findings & metrics", "value": trunc(metrics_block), "inline": False},
+                  {"name": "CodeRabbit review", "value": trunc(cr_review), "inline": False},
                   {"name": "SonarQube main", "value": trunc(sonar_badges), "inline": False},
               ]
               if ai_summary:
@@ -866,7 +1071,7 @@ jobs:
                   title = f"⚠️ vyos-ls1046a CI Jobs Passed — {qualifier} on {ref_name}"
                   color = 16753920
                   default_verdict = (
-                      f"{len(passed_names)} CI jobs passed; this run's Sonar gate is `{sonar_gate}`. "
+                      f"{len(passed_names)} CI jobs passed. Sonar gate: `{sonar_gate}`. "
                       f"The latest SonarQube main snapshot has `{sonar_vulns}` security and `{sonar_bugs}` reliability issues; "
                       f"Code Scanning has `{cs_label}` open alerts."
                   )
@@ -874,7 +1079,7 @@ jobs:
                   title = f"✅ vyos-ls1046a Scan Clean on {ref_name}"
                   color = 5763719
                   default_verdict = (
-                      f"All {len(passed_names)} CI jobs passed with Sonar Gate `{sonar_gate}`, "
+                      f"All {len(passed_names)} CI jobs passed. Sonar gate: `{sonar_gate}`. "
                       f"`0` secrets, `0` assembled errors, and `0` open Code Scanning alerts."
                   )
 
@@ -890,6 +1095,7 @@ jobs:
                   {"name": "Run", "value": f"[#{run_number}]({run_url})", "inline": True},
                   {"name": "Sonar Gate", "value": f"`{sonar_gate}`", "inline": True},
                   {"name": "Findings & metrics", "value": trunc(metrics_block), "inline": False},
+                  {"name": "CodeRabbit review", "value": trunc(cr_review), "inline": False},
                   {"name": "SonarQube main", "value": trunc(sonar_badges), "inline": False},
                   {"name": "Quality verdict", "value": trunc(ai_verdict or default_verdict), "inline": False},
                   {"name": "Dashboards", "value": dashboards_value, "inline": False},
@@ -907,7 +1113,7 @@ jobs:
 
           HTTP_CODE=$(curl --proto '=https' --tlsv1.2 -sS -o /tmp/discord-resp.txt -w '%{http_code}' -X POST \
             -H "Authorization: Bot ${DISCORD_BOT_KEY}" \
-            -H "User-Agent: DiscordBot (https://github.com/mihakralj/vyos-ls1046a-build, 1.0)" \
+            -H "User-Agent: DiscordBot (https://github.com/${GITHUB_REPOSITORY}, 1.0)" \
             -H "Content-Type: application/json" \
             --data-binary "${PAYLOAD}" \
             "https://discord.com/api/v10/channels/1519025519327318239/messages")

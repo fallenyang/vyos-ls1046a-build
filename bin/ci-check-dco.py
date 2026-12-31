@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-2.0-or-later
 # SPDX-FileCopyrightText: 2026 Miha Kralj
 """Check pull-request commit trailers without executing pull-request code."""
 
@@ -13,7 +13,23 @@ from pathlib import Path
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-SIGNOFF = re.compile(r"^Signed-off-by:\s*(.*?)\s*<([^<>]+)>\s*$", re.IGNORECASE)
+
+
+# Dependabot signs off with an address that is neither its author nor committer.
+DEPENDABOT_SIGNOFF = ("dependabot[bot]", "support@github.com")
+DEPENDABOT_ID = 49699333
+GITHUB_WEB_FLOW_ID = 19864447
+
+
+def is_dependabot(item):
+    """True only for a commit that GitHub signed and attributes to Dependabot."""
+    def account(role):
+        value = item.get(role)
+        return value.get("id") if isinstance(value, dict) else None
+
+    verification = item["commit"].get("verification")
+    return (isinstance(verification, dict) and verification.get("verified") is True
+            and account("author") == DEPENDABOT_ID and account("committer") == GITHUB_WEB_FLOW_ID)
 
 
 def identity(value):
@@ -43,15 +59,21 @@ def check_commits(commits, expected_count, expected_head):
         if not isinstance(data, dict) or not isinstance(data.get("message"), str):
             raise ValueError(f"{item['sha']}: commit message or metadata is missing")
         identities = {identity(data.get("author")), identity(data.get("committer"))}
+        if is_dependabot(item):
+            identities.add(DEPENDABOT_SIGNOFF)
         result = subprocess.run(
-            ["git", "interpret-trailers", "--parse"],
+            ["git", "interpret-trailers", "--parse", "--no-divider"],
             input=data["message"], text=True, capture_output=True, check=True,
         )
         signed = set()
         for line in result.stdout.splitlines():
-            match = SIGNOFF.fullmatch(line)
-            if match:
-                signed.add((match.group(1).strip().casefold(), match.group(2).strip().casefold()))
+            field, separator, value = line.partition(":")
+            if not separator or field.strip().casefold() != "signed-off-by":
+                continue
+            name, opener, remainder = value.rpartition("<")
+            email, closer, suffix = remainder.partition(">")
+            if opener and closer and name.strip() and email.strip() and not suffix.strip():
+                signed.add((name.strip().casefold(), email.strip().casefold()))
         if not identities.intersection(signed):
             errors.append(f"{item['sha']}: no Signed-off-by trailer matching the author or committer")
     return errors

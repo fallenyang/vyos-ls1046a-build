@@ -53,6 +53,7 @@ struct dpaa_wgfp_tuple {
 struct wgfp_pst {
 	struct wg_peer *peer;
 	struct net_device *wgdev;
+	u64 rx_min_obs_seq;
 };
 
 struct wgfp_tmpl {
@@ -97,6 +98,7 @@ struct wgfp_obs {
 	int ifindex;
 	unsigned long jiffies;
 	u64 epoch;
+	u64 obs_seq;
 };
 
 struct wgfp_obs_ring {
@@ -132,6 +134,7 @@ int main(void)
 	struct wgfp_pst pst = { .peer = &peer, .wgdev = &wgdev };
 	struct dpaa_wgfp_tuple rt = {};
 	int ifindex = 0;
+	u64 epoch = 0;
 
 	peer.endpoint.addr.sa_family = AF_INET;
 	peer.endpoint.addr4.sin_addr.s_addr = htonl(0x0a000002);
@@ -153,7 +156,7 @@ int main(void)
 		.epoch = 1,
 	};
 	wg.incoming_port = 51821; /* listen-port changed */
-	assert(!wgfp_rx_observed(&pst, &rt, &ifindex));
+	assert(!wgfp_rx_observed(&pst, &rt, &ifindex, &epoch));
 
 	/* 2. Newest jiffies across CPUs must win over older CPU0 observation. */
 	wg.incoming_port = 51820;
@@ -170,8 +173,16 @@ int main(void)
 		.jiffies = 9900,
 		.epoch = 1,
 	};
-	assert(wgfp_rx_observed(&pst, &rt, &ifindex));
+	assert(wgfp_rx_observed(&pst, &rt, &ifindex, &epoch));
 	assert(ifindex == 4 && rt.daddr == htonl(0x0a000009));
+
+	/* 2b. Scoped rx_min_obs_seq rejects pre-revoke observations without touching epoch. */
+	mock_rings[1].e[2].obs_seq = 5;
+	pst.rx_min_obs_seq = 6;
+	assert(!wgfp_rx_observed(&pst, &rt, &ifindex, &epoch));
+	mock_rings[1].e[2].obs_seq = 6;
+	assert(wgfp_rx_observed(&pst, &rt, &ifindex, &epoch));
+	pst.rx_min_obs_seq = 0;
 
 	/* 3. wgfp_endpoint_matches() must reject stale udp->source after listen-port change. */
 	struct wgfp_tmpl tmpl = { .family = AF_INET, .l2_hlen = 14, .hlen = 14 + sizeof(struct iphdr) + sizeof(struct udphdr) };

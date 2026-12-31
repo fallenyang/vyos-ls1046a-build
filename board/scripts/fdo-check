@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # fdo-check — production health check for FDO plain routed IPv4/IPv6 unicast
-# hardware offload on the LS1046A board.
+# hardware offload on the LS1046A and LS1043A boards.
 #
 # Usage: sudo fdo-check
 #
@@ -24,13 +24,13 @@
 # Exit codes:
 #   0  all required production checks passed (WARN/SKIP do not fail)
 #   1  at least one required production check failed
-#   2  not an LS1046A board
+#   2  not an LS1046A or LS1043A board
 
 set -u
 
 if [ "${1:-}" = "--capability-json" ]; then
-    exec python3 -c '
-import json, os, re, subprocess, sys
+    exec python3 -I -c '
+import json, os, platform, re, subprocess, sys
 from pathlib import Path
 for p in ("/usr/lib/python3/dist-packages/vyos",
           str(Path(sys.argv[1]).resolve().parents[2] / "data/vyos-1x-files/python/vyos")):
@@ -38,75 +38,143 @@ for p in ("/usr/lib/python3/dist-packages/vyos",
         sys.path.insert(0, p)
 import frontier_capability as fc
 
-cfg = ""
-if os.access("/opt/vyatta/bin/vyatta-op-cmd-wrapper", os.X_OK):
-    cfg = subprocess.run(
-        ["/opt/vyatta/bin/vyatta-op-cmd-wrapper", "show", "configuration", "commands"],
-        capture_output=True, text=True, check=False,
-    ).stdout
+compat = Path("/proc/device-tree/compatible")
+compat_bytes = compat.read_bytes() if compat.is_file() else b""
+# Board layers this script knows: LS1046A (5 DPAA netdevs) and LS1043A (6).
+board_id = "ls1043a" if b"fsl,ls1043a" in compat_bytes else "ls1046a"
+port_names = (("eth0", "eth1", "eth2", "eth3", "eth4", "eth5")
+              if board_id == "ls1043a"
+              else ("eth0", "eth1", "eth2", "eth3", "eth4"))
+known_board = b"fsl,ls1046a" in compat_bytes or b"fsl,ls1043a" in compat_bytes
+fdo_loaded = Path("/sys/module/fdo").is_dir()
 
-ks = {}
-for name in ("vlan_offload", "pppoe_offload", "nat44_offload", "nat66_offload",
-             "bridge_offload", "ipsec"):
-    p = Path(f"/sys/module/fdo/parameters/{name}")
-    if p.is_file():
-        ks[name] = p.read_text(encoding="utf-8").strip().lower() in ("y", "1", "true")
-
-caam_live = (
-    os.path.isdir("/sys/bus/platform/drivers/caam_jr")
-    and bool(__import__("glob").glob("/sys/bus/platform/drivers/caam_jr/*.jr"))
-)
-proc_crypto = Path("/proc/crypto")
-if proc_crypto.is_file():
-    caam_live = caam_live and "caam" in proc_crypto.read_text(
-        encoding="utf-8", errors="replace"
+if compat.is_file() and not known_board and not fdo_loaded:
+    doc = fc.build_capability_document(
+        board_id=os.environ.get("FRONTIER_BOARD", "generic"),
+        backend_id="kernel-sw",
+        driver="linux",
+        version=platform.release(),
+        firmware="none",
+        backend_state="idle",
+        ports=[],
     )
+else:
+    cfg = ""
+    if os.access("/opt/vyatta/bin/vyatta-op-cmd-wrapper", os.X_OK):
+        res = subprocess.run(
+            ["/opt/vyatta/bin/vyatta-op-cmd-wrapper", "show", "configuration", "commands"],
+            capture_output=True, text=True, check=False, timeout=10,
+        )
+        cfg = res.stdout if res.returncode == 0 else ""
 
-vpp_running = subprocess.run(
-    ["systemctl", "is-active", "--quiet", "vpp.service"],
-    capture_output=True, check=False, timeout=5,
-).returncode == 0
+    ks = {}
+    for name in ("vlan_offload", "pppoe_offload", "nat44_offload", "nat66_offload",
+                 "bridge_offload", "tunnel_offload", "dscp_pcp_offload", "ipsec"):
+        p = Path(f"/sys/module/fdo/parameters/{name}")
+        if p.is_file():
+            ks[name] = p.read_text(encoding="utf-8").strip().lower() in ("y", "1", "true")
 
-ver = "?"
-vp = Path("/sys/module/fdo/version")
-if vp.is_file():
-    ver = vp.read_text(encoding="utf-8").strip()
+    caam_live = (
+        os.path.isdir("/sys/bus/platform/drivers/caam_jr")
+        and bool(__import__("glob").glob("/sys/bus/platform/drivers/caam_jr/*.jr"))
+    )
+    proc_crypto = Path("/proc/crypto")
+    if proc_crypto.is_file():
+        caam_live = caam_live and "caam" in proc_crypto.read_text(
+            encoding="utf-8", errors="replace"
+        )
 
-compat_text = ""
-compat_path = Path("/proc/device-tree/compatible")
-if compat_path.is_file():
-    compat_text = compat_path.read_bytes().decode("utf-8", errors="replace")
-is_ls1043a = "fsl,ls1043a" in compat_text
-board_id = "ls1043a" if is_ls1043a else "ls1046a"
-port_names = ("eth0", "eth1", "eth2", "eth3", "eth4", "eth5") if is_ls1043a else ("eth0", "eth1", "eth2", "eth3", "eth4")
+    try:
+        vpp_running = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "vpp.service"],
+            capture_output=True, check=False, timeout=5,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        vpp_running = False
 
-ports = []
-for dev in port_names:
-    if not Path(f"/sys/class/net/{dev}").is_dir():
-        continue
-    fams = []
-    for fam in ("ipv4", "ipv6"):
-        if re.search(rf"^set interfaces ethernet {dev} offload {fam}$", cfg, re.M):
-            fams.append(fam)
-    vpp_owned = bool(re.search(rf"^set vpp settings interface {dev}\b", cfg, re.M))
-    ports.append(fc.build_fdo_port(
-        dev,
-        families=fams,
-        killswitches=ks,
-        vpp_owned=vpp_owned,
-        vpp_running=vpp_running,
-        caam_live=caam_live,
-    ))
+    def ynl(*args):
+        # Needs CAP_NET_ADMIN; None means the counters could not be read.
+        try:
+            res = subprocess.run(["/usr/local/bin/ynl", "--family", "fdo", *args, "--output-json"],
+                                 capture_output=True, text=True, check=False, timeout=5)
+            return json.loads(res.stdout) if res.returncode == 0 else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
 
-doc = fc.build_capability_document(
-    board_id=board_id,
-    backend_id="fdo-dpaa1",
-    driver="fdo",
-    version=ver,
-    firmware="fman-ucode-210.10.1",
-    backend_state="active" if Path("/sys/module/fdo").is_dir() else "idle",
-    ports=ports,
-)
+    info = stats = None
+    if fdo_loaded:
+        info = ynl("--do", "get-info")
+        stats = ynl("--dump", "get-port-stats")
+    if isinstance(info, dict) and isinstance(info.get("info"), dict):
+        info = info["info"]
+    elif not isinstance(info, dict):
+        info = None
+    if isinstance(stats, dict):
+        stats_rows = [stats]
+    elif isinstance(stats, list):
+        stats_rows = [s for s in stats if isinstance(s, dict)]
+    else:
+        stats_rows = []
+    port_stats = {s.get("ifname"): s for s in stats_rows if s.get("ifname")}
+
+    ver = "?"
+    vp = Path("/sys/module/fdo/version")
+    if vp.is_file():
+        ver = vp.read_text(encoding="utf-8").strip()
+
+    ports = []
+    for dev in port_names:
+        if not Path(f"/sys/class/net/{dev}").is_dir():
+            continue
+        fams = []
+        for fam in ("ipv4", "ipv6"):
+            if re.search(rf"^set interfaces ethernet [\x27\x22]?{dev}[\x27\x22]? offload [\x27\x22]?{fam}[\x27\x22]?$", cfg, re.M):
+                fams.append(fam)
+        vpp_owned = bool(re.search(rf"^set vpp settings interface [\x27\x22]?{dev}[\x27\x22]?(?:\s|$)", cfg, re.M))
+        st = port_stats.get(dev, {})
+        degraded = None
+        if fams and not vpp_owned:
+            if not fdo_loaded:
+                degraded = "fdo-module-not-loaded"
+            elif stats is None:
+                degraded = "fdo-telemetry-unavailable"
+            elif not st:
+                degraded = "port-not-registered-with-fdo"
+        ports.append(fc.build_fdo_port(
+            dev,
+            counters={
+                "hw_packets": st.get("hw-rx-packets", 0) + st.get("hw-tx-packets", 0),
+                "hw_bytes": st.get("hw-rx-bytes", 0) + st.get("hw-tx-bytes", 0),
+            },
+            degraded_reason=degraded,
+            families=fams,
+            killswitches=ks,
+            vpp_owned=vpp_owned,
+            vpp_running=vpp_running,
+            caam_live=caam_live,
+        ))
+
+    firmware = "unknown"
+    flows = None
+    if info:
+        uf, umaj, umin = info.get("ucode-family"), info.get("ucode-major"), info.get("ucode-minor")
+        if uf is not None and umaj is not None and umin is not None:
+            firmware = f"fman-ucode-{uf}.{umaj}.{umin}"
+        if "num-flows" in info and "max-flows" in info:
+            flows = {"active": info["num-flows"], "max": info["max-flows"]}
+
+    doc = fc.build_capability_document(
+        board_id=board_id,
+        backend_id="fdo-dpaa1",
+        driver="fdo",
+        version=ver,
+        firmware=firmware,
+        backend_state=("active" if info else "degraded") if fdo_loaded else "idle",
+        degraded_reason="fdo-telemetry-unavailable" if fdo_loaded and not info else None,
+        flows=flows,
+        raw_fallbacks=info.get("fallback", {}) if info and isinstance(info.get("fallback"), dict) else None,
+        ports=ports,
+    )
 errs = fc.validate_capability_document(doc)
 if errs:
     for e in errs:
@@ -142,21 +210,19 @@ TMPDIR_CHECK=$(mktemp -d /tmp/fdo-check.XXXXXX 2>/dev/null || echo /tmp/fdo-chec
 mkdir -p "$TMPDIR_CHECK" 2>/dev/null || true
 trap 'rm -rf "$TMPDIR_CHECK"' EXIT HUP INT TERM
 
-IS_LS1043A=0
 if [ ! -r /proc/device-tree/compatible ]; then
     echo 'fdo-check: not an LS1046A/LS1043A board' >&2
     exit 2
-elif tr '\0' '\n' < /proc/device-tree/compatible | grep -q '^fsl,ls1043a$'; then
-    IS_LS1043A=1
-elif ! tr '\0' '\n' < /proc/device-tree/compatible | grep -q '^fsl,ls1046a$'; then
+fi
+if tr '\0' '\n' < /proc/device-tree/compatible | grep -qx 'fsl,ls1043a'; then
+    BOARD_ID=ls1043a
+    BOARD_PORTS=(eth0 eth1 eth2 eth3 eth4 eth5)
+elif tr '\0' '\n' < /proc/device-tree/compatible | grep -qx 'fsl,ls1046a'; then
+    BOARD_ID=ls1046a
+    BOARD_PORTS=(eth0 eth1 eth2 eth3 eth4)
+else
     echo 'fdo-check: not an LS1046A/LS1043A board' >&2
     exit 2
-fi
-
-if [ "$IS_LS1043A" -eq 1 ]; then
-    BOARD_PORTS=(eth0 eth1 eth2 eth3 eth4 eth5)
-else
-    BOARD_PORTS=(eth0 eth1 eth2 eth3 eth4)
 fi
 
 IS_ROOT=0
@@ -196,8 +262,8 @@ fi
 # FDO offload is configured per interface and per address family via
 # `offload ipv4` / `offload ipv6` (the older single `offload ask` node was
 # removed in the family-split CLI). An interface counts as FDO-offloaded when
-# either family is enabled. Enumerate all five DPAA netdevs; do not hard-code
-# the eth3/eth4 pair (five-port breadth).
+# either family is enabled. Enumerate every DPAA netdev of the detected board
+# layer; do not hard-code the eth3/eth4 pair (five/six-port breadth).
 FDO_PORTS=()
 for dev in "${BOARD_PORTS[@]}"; do
     if echo "$config_command_output" \
@@ -211,7 +277,7 @@ hdr '1) Platform and DPAA1 transit ports'
 # ---------------------------------------------------------------------------
 
 model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || echo '?')
-record_ok "board: $model"
+record_ok "board: $model ($BOARD_ID)"
 
 DPAA_PORTS=()
 for dev in "${BOARD_PORTS[@]}"; do
@@ -224,7 +290,7 @@ done
 if [ "${#DPAA_PORTS[@]}" -eq "${#BOARD_PORTS[@]}" ]; then
     record_ok "DPAA1 netdevs present: ${BOARD_PORTS[*]}"
 else
-    record_fail "missing DPAA1 netdev(s); found: ${DPAA_PORTS[*]:-(none)}"
+    record_fail "missing DPAA1 netdev(s); found: ${DPAA_PORTS[*]:-(none)} of ${BOARD_PORTS[*]}"
 fi
 
 ip_forward=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)
@@ -489,7 +555,7 @@ fi
 
 for dev in "${FDO_PORTS[@]}"; do
     # Physical ingress FMan hwport IDs; must match vyos-1x set_fdo_offload().
-    if [ "$IS_LS1043A" -eq 1 ]; then
+    if [ "$BOARD_ID" = ls1043a ]; then
         case "$dev" in
             eth0) port_hex=0x08 ;;
             eth1) port_hex=0x09 ;;

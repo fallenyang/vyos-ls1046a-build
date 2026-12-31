@@ -53,15 +53,7 @@ fi
 # patch-mmcblk-default were Python patchers; both have been folded back into
 # proper git-format unified diffs (vyos-1x-010-*.patch handles vpp; the mmcblk
 # default is now part of vyos-1x-007-prefer-emmc-default.patch).
-# These need package versions only the trixie channel builds (strongSwan
-# 6.1.0 without IKEv1, OpenSSH 10.x and strongSwan ML-KEM); -rolling ships
-# upstream's packages and leaves them out.
-TRIXIE_ONLY_PATCHES='vyos-1x-065-strongswan-610-ikev1-warning.patch vyos-1x-066-ssh-pq-kex.patch vyos-1x-067-ipsec-hybrid-mlkem.patch'
 for p in data/vyos-1x-*.patch; do
-  if [ "${RELEASE_CHANNEL:-trixie}" != trixie ] && [[ " $TRIXIE_ONLY_PATCHES " == *" ${p##*/} "* ]]; then
-    echo "### ${RELEASE_CHANNEL}: skipping ${p##*/}"
-    continue
-  fi
   cp "$p" "$PATCH_STAGING/"
 done
 cp data/reftree.cache "$PATCH_STAGING/"
@@ -92,7 +84,7 @@ cp -a data/vyos-1x-files "$PATCH_STAGING/"
 # install in lb chroot. Verified failure mode in run 25706953044 (2026-05-12).
 # Literal '''...''' passes the body through verbatim, so bash receives \"
 # unmolested and converts it to " correctly.
-# Reference for host replay and patch-rot checks, not a build pin or a board
+# Reference for host replays, not a build pin or a board
 # qualification. Rolling builds the upstream rolling HEAD resolved below.
 VYOS1X_COMMIT=94ab1a2c97f72e1d68067bf0b78e924ebb627ba0
 # shellcheck disable=SC2034 # parsed by bin/ci-verify-iso-manifest.py
@@ -101,6 +93,7 @@ VYOS1X_COMMIT=$(git ls-remote https://github.com/vyos/vyos-1x.git refs/heads/rol
 [[ "$VYOS1X_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve vyos-1x rolling HEAD"; exit 1; }
 echo "### ${RELEASE_CHANNEL:-trixie}: vyos-1x rolling HEAD $VYOS1X_COMMIT"
 echo "VYOS1X_COMMIT=$VYOS1X_COMMIT" >> "${GITHUB_ENV:-/dev/null}"
+echo "vyos_1x_commit=$VYOS1X_COMMIT" >> "${GITHUB_OUTPUT:-/dev/null}"
 cat > "$VYOS1X_BUILD/package.toml" <<'EOF'
 [[packages]]
 name = "vyos-1x"
