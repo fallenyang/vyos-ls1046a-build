@@ -424,6 +424,14 @@ mkdir -p "$ROOTFS/etc/systemd/system/local-fs.target.wants" "$ROOTFS/etc/systemd
 ln -sf ../nse3000-data-bind.service "$ROOTFS/etc/systemd/system/local-fs.target.wants/nse3000-data-bind.service"
 ln -sf ../nse3000-ledd.service "$ROOTFS/etc/systemd/system/multi-user.target.wants/nse3000-ledd.service"
 
+# Mask LS1046A-only hardware units (NSE 3000 has no LP5812 RGBW LED or EMC2305 fan)
+for u in monoledd.service vyos-led-reconcile.service vyos-led-reconcile.timer vyos-led-reconcile.path fan-pid.service vyos-fan-reconcile.service; do
+    rm -f "$ROOTFS/etc/systemd/system/multi-user.target.wants/$u" \
+          "$ROOTFS/etc/systemd/system/timers.target.wants/$u" \
+          "$ROOTFS/etc/systemd/system/paths.target.wants/$u"
+    ln -sf /dev/null "$ROOTFS/etc/systemd/system/$u"
+done
+
 python3 -m py_compile \
     "$ROOTFS/usr/lib/python3/dist-packages/vyos/ifconfig/ethernet.py" \
     "$ROOTFS/usr/libexec/vyos/conf_mode/interfaces_ethernet.py" \
