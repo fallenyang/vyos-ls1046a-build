@@ -76,16 +76,22 @@ PY
 }
 
 verify_ko_sig() {
-    local expected="$1"; shift
-    local ko got
+    local expected_serial="$1" expected_skid="$2" expected_kver="$3"
+    shift 3
+    local ko got vm
     for ko in "$@"; do
-        got="$(modinfo -F sig_key "$ko" 2>/dev/null | tr -d ':' | tr '[:lower:]' '[:upper:]' || true)"
-        if [ -z "$got" ] || [ "$got" != "$expected" ]; then
-            echo "ERROR: $ko sig_key='$got' != expected='$expected'" >&2
+        vm="$(modinfo -F vermagic "$ko" 2>/dev/null | awk '{print $1}' || true)"
+        if [ -z "$vm" ] || [ "$vm" != "$expected_kver" ]; then
+            echo "ERROR: $ko vermagic='$vm' != expected='$expected_kver'" >&2
+            exit 1
+        fi
+        got="$(modinfo -F sig_key "$ko" 2>/dev/null | tr -d ' :' | tr '[:lower:]' '[:upper:]' || true)"
+        if [ -z "$got" ] || { [ "$got" != "$expected_serial" ] && [ "$got" != "$expected_skid" ]; }; then
+            echo "ERROR: $ko sig_key='$got' != expected serial='$expected_serial' or SKID='$expected_skid'" >&2
             exit 1
         fi
     done
-    echo "OK: verified sig_key=$expected on $# module(s)"
+    echo "OK: verified vermagic=$expected_kver and sig_key (serial/SKID) on $# module(s)"
 }
 
 # 1. Resolve & download latest upstream hw-offload rolling ISO
@@ -120,6 +126,7 @@ KVER="$(find "$WORK_DIR/rootfs/lib/modules" -mindepth 1 -maxdepth 1 -type d -pri
 [ -n "$KVER" ] || { echo "ERROR: no kernel dir under rootfs/lib/modules" >&2; exit 1; }
 KBASE="${KVER%%-*}"
 KLOCAL="-${KVER#*-}"
+export LOCALVERSION="$KLOCAL"
 KREV="$(printf '%s' "$KLOCAL" | sed -E 's/^-([0-9]+).*/\1/')"
 echo "Detected upstream KVER=$KVER (KBASE=$KBASE, KREV=$KREV, KLOCAL=$KLOCAL)"
 
@@ -142,7 +149,8 @@ sed -i 's/^void \*fman_pcd_ic_buf_base;$/extern void *fman_pcd_ic_buf_base;/' \
 "$KDIR/scripts/config" --file "$KDIR/.config" --disable CONFIG_LOCALVERSION_AUTO
 
 mkdir -p "$KDIR/certs"
-if [ ! -s "$KDIR/certs/signing_key.pem" ] || [ ! -s "$KDIR/certs/signing_key.x509" ]; then
+if [ ! -s "$KDIR/certs/signing_key.pem" ]; then
+    rm -f "$KDIR/certs/signing_key.x509"
     openssl req -new -x509 -utf8 -sha512 -days 36500 -batch -nodes \
         -newkey rsa:4096 \
         -subj '/CN=NSE3000 ephemeral build signing key/' \
@@ -150,16 +158,14 @@ if [ ! -s "$KDIR/certs/signing_key.pem" ] || [ ! -s "$KDIR/certs/signing_key.x50
         -addext 'keyUsage=digitalSignature' \
         -addext 'extendedKeyUsage=codeSigning' \
         -keyout "$KDIR/certs/signing_key.pem.key" \
-        -out "$KDIR/certs/signing_key.x509"
+        -out "$KDIR/certs/signing_key.pem.crt"
     # Linux CONFIG_MODULE_SIG_KEY expects a combined key+cert PEM when pointing at a file.
-    cat "$KDIR/certs/signing_key.pem.key" "$KDIR/certs/signing_key.x509" > "$KDIR/certs/signing_key.pem"
-    rm -f "$KDIR/certs/signing_key.pem.key"
+    # Let Kbuild's certs/extract-cert generate the DER-encoded signing_key.x509.
+    cat "$KDIR/certs/signing_key.pem.key" "$KDIR/certs/signing_key.pem.crt" > "$KDIR/certs/signing_key.pem"
+    rm -f "$KDIR/certs/signing_key.pem.key" "$KDIR/certs/signing_key.pem.crt"
 fi
 "$KDIR/scripts/config" --file "$KDIR/.config" --set-str CONFIG_MODULE_SIG_KEY "certs/signing_key.pem"
 make -C "$KDIR" ARCH=arm64 olddefconfig
-
-CERT_SERIAL="$(openssl x509 -in "$KDIR/certs/signing_key.x509" -noout -serial | cut -d= -f2 | tr '[:lower:]' '[:upper:]')"
-echo "Kernel module signing cert serial: $CERT_SERIAL"
 
 sign_and_strip() {
     local ko="$1"
@@ -180,6 +186,18 @@ if [ "$BUILT_KVER" != "$KVER" ]; then
 fi
 grep -q ' fman_get_loaded_ucode_id$' "$KDIR/System.map" || { echo "ERROR: fman_get_loaded_ucode_id missing from System.map (patch 186)" >&2; exit 1; }
 grep -q ' rtl8211f_read_status$' "$KDIR/System.map" || { echo "ERROR: rtl8211f_read_status missing from System.map (patch 187)" >&2; exit 1; }
+
+CERT_FILE="$KDIR/certs/signing_key.x509"
+cert_field() {
+    local flag="$1"
+    openssl x509 -in "$CERT_FILE" -inform DER -noout "$flag" 2>/dev/null \
+        || openssl x509 -in "$CERT_FILE" -inform PEM -noout "$flag" 2>/dev/null \
+        || true
+}
+CERT_SERIAL="$(cert_field -serial | sed 's/^serial=//' | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+CERT_SKID="$(cert_field -ext subjectKeyIdentifier | tail -1 | tr -d ' :' | tr '[:lower:]' '[:upper:]')"
+[ -n "$CERT_SERIAL" ] || [ -n "$CERT_SKID" ] || { echo "ERROR: could not read serial/SKID from $CERT_FILE" >&2; exit 1; }
+echo "Kernel module signing cert serial=${CERT_SERIAL:-none} SKID=${CERT_SKID:-none}"
 
 # 6. Build, strip, sign & verify all 9 OOT modules
 log "6/9 Building & signing 9 OOT modules"
@@ -216,7 +234,9 @@ cp "$JOOL_DIR/src/mod/common/jool_common.ko" "$JOOL_DIR/src/mod/nat64/jool.ko" "
 
 # 6c. nat-rtsp
 RTSP_URL="$(pkg_toml_field nat-rtsp scm_url)"
+RTSP_URL="${RTSP_URL:-https://github.com/maru-sama/rtsp-linux.git}"
 RTSP_COMMIT="$(pkg_toml_field nat-rtsp commit_id)"
+RTSP_COMMIT="${RTSP_COMMIT:-5aeee02}"
 git clone -q "$RTSP_URL" "$OOT_SRC/nat-rtsp"
 git -C "$OOT_SRC/nat-rtsp" checkout -q "$RTSP_COMMIT"
 make -C "$OOT_SRC/nat-rtsp" KERNELDIR="$KDIR" ARCH=arm64 -j"$NPROC"
@@ -224,7 +244,9 @@ cp "$OOT_SRC/nat-rtsp/nf_conntrack_rtsp.ko" "$OOT_SRC/nat-rtsp/nf_nat_rtsp.ko" "
 
 # 6d. ipt-netflow
 NETFLOW_URL="$(pkg_toml_field ipt-netflow scm_url)"
+NETFLOW_URL="${NETFLOW_URL:-https://github.com/nuclearcat/ipt-netflow.git}"
 NETFLOW_COMMIT="$(pkg_toml_field ipt-netflow commit_id)"
+NETFLOW_COMMIT="${NETFLOW_COMMIT:-6135551}"
 git clone -q "$NETFLOW_URL" "$OOT_SRC/ipt-netflow"
 git -C "$OOT_SRC/ipt-netflow" checkout -q "$NETFLOW_COMMIT"
 if [ -d "$VB_KDIR/patches/ipt-netflow" ]; then
@@ -232,26 +254,34 @@ if [ -d "$VB_KDIR/patches/ipt-netflow" ]; then
         [ -f "$p" ] && patch -d "$OOT_SRC/ipt-netflow" -p1 < "$p"
     done
 fi
-if [ -f "$REPO_ROOT/kernel/oot-patches/ipt-netflow/sampling-log-level.patch" ]; then
-    patch -d "$OOT_SRC/ipt-netflow" -p1 < "$REPO_ROOT/kernel/oot-patches/ipt-netflow/sampling-log-level.patch"
+if [ -f "$REPO_ROOT/kernel/oot-modules/ipt-netflow/sampling-log-level.patch" ]; then
+    patch -d "$OOT_SRC/ipt-netflow" -p1 < "$REPO_ROOT/kernel/oot-modules/ipt-netflow/sampling-log-level.patch"
 fi
 (cd "$OOT_SRC/ipt-netflow" && ./configure --enable-direction --enable-macaddress --enable-vlan --enable-sampler --enable-aggregation --kdir="$KDIR" && make ipt_NETFLOW.ko)
 cp "$OOT_SRC/ipt-netflow/ipt_NETFLOW.ko" "$OOT_OUT/ipt_NETFLOW.ko"
 
 # 6e. accel-ppp-ng kernel drivers (ipoe.ko + vlan_mon.ko, no VPP userspace needed)
 ACCEL_URL="$(pkg_toml_field accel-ppp-ng scm_url)"
+ACCEL_URL="${ACCEL_URL:-https://github.com/accel-ppp/accel-ppp-ng.git}"
 ACCEL_COMMIT="$(pkg_toml_field accel-ppp-ng commit_id)"
+ACCEL_COMMIT="${ACCEL_COMMIT:-9c2c18e}"
 git clone -q "$ACCEL_URL" "$OOT_SRC/accel-ppp-ng"
 git -C "$OOT_SRC/accel-ppp-ng" checkout -q "$ACCEL_COMMIT"
 mkdir -p "$OOT_SRC/accel-ppp-ng/build"
 cmake -S "$OOT_SRC/accel-ppp-ng" -B "$OOT_SRC/accel-ppp-ng/build" \
     -DBUILD_IPOE_DRIVER=TRUE \
     -DBUILD_VLAN_MON_DRIVER=TRUE \
+    -DLUA=5.3 \
     -DKDIR="$KDIR" \
     -DMODULES_KDIR="$KVER"
-cmake --build "$OOT_SRC/accel-ppp-ng/build" --target ipoe_drv vlan_mon_drv -j"$NPROC"
-cp "$OOT_SRC/accel-ppp-ng/build/drivers/ipoe/driver/ipoe.ko" "$OOT_OUT/ipoe.ko"
-cp "$OOT_SRC/accel-ppp-ng/build/drivers/vlan_mon/driver/vlan_mon.ko" "$OOT_OUT/vlan_mon.ko"
+cmake --build "$OOT_SRC/accel-ppp-ng/build" --target ipoe_drv vlan_mon_drv -j"$NPROC" \
+    || cmake --build "$OOT_SRC/accel-ppp-ng/build" -j"$NPROC"
+IPOE_KO="$(find "$OOT_SRC/accel-ppp-ng/build" -type f -name ipoe.ko | head -n1)"
+VLAN_MON_KO="$(find "$OOT_SRC/accel-ppp-ng/build" -type f -name vlan_mon.ko | head -n1)"
+[ -n "$IPOE_KO" ] || { echo "ERROR: ipoe.ko not found under accel-ppp-ng/build" >&2; exit 1; }
+[ -n "$VLAN_MON_KO" ] || { echo "ERROR: vlan_mon.ko not found under accel-ppp-ng/build" >&2; exit 1; }
+cp "$IPOE_KO" "$OOT_OUT/ipoe.ko"
+cp "$VLAN_MON_KO" "$OOT_OUT/vlan_mon.ko"
 
 OOT_KOS=(
     "$OOT_OUT/fdo.ko"
@@ -267,7 +297,7 @@ OOT_KOS=(
 for ko in "${OOT_KOS[@]}"; do
     sign_and_strip "$ko"
 done
-verify_ko_sig "$CERT_SERIAL" "${OOT_KOS[@]}"
+verify_ko_sig "$CERT_SERIAL" "$CERT_SKID" "$KVER" "${OOT_KOS[@]}"
 verify_ko_crcs "$KDIR/Module.symvers" "${OOT_KOS[@]}"
 
 # 7. Compile Cambium NSE 3000 DTB
@@ -283,12 +313,16 @@ cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
 MOD_STAGE="$WORK_DIR/mod-stage"
 mkdir -p "$MOD_STAGE"
 make -C "$KDIR" ARCH=arm64 INSTALL_MOD_PATH="$MOD_STAGE" INSTALL_MOD_STRIP=1 modules_install >/dev/null
+find "$MOD_STAGE/lib/modules/$KVER/kernel" -name '*.ko.xz' -print0 | xargs -0 -r -P "$NPROC" xz -d
 mapfile -t BUILT_INTREE_KOS < <(find "$MOD_STAGE/lib/modules/$KVER/kernel" -name '*.ko' | sort)
+[ "${#BUILT_INTREE_KOS[@]}" -gt 0 ] || { echo "ERROR: no in-tree .ko modules found after modules_install" >&2; exit 1; }
 for ko in "${BUILT_INTREE_KOS[@]}"; do
-    "$KDIR/scripts/sign-file" sha512 \
-        "$KDIR/certs/signing_key.pem" \
-        "$KDIR/certs/signing_key.x509" \
-        "$ko"
+    if ! grep -q '~Module signature appended~' < <(tail -c 28 "$ko"); then
+        "$KDIR/scripts/sign-file" sha512 \
+            "$KDIR/certs/signing_key.pem" \
+            "$KDIR/certs/signing_key.x509" \
+            "$ko"
+    fi
 done
 # Build lookup table: basename -> full path of signed built .ko
 declare -A BUILT_KO_BY_NAME=()
@@ -319,7 +353,7 @@ while IFS= read -r -d '' target; do
     cp -p "$src" "$target"
     INITRD_REPLACED+=("$target")
 done < <(find "$INITRD_MOD_ROOT/lib/modules/$KVER" -name '*.ko' -print0)
-verify_ko_sig "$CERT_SERIAL" "${INITRD_REPLACED[@]}"
+verify_ko_sig "$CERT_SERIAL" "$CERT_SKID" "$KVER" "${INITRD_REPLACED[@]}"
 verify_ko_crcs "$KDIR/Module.symvers" "${INITRD_REPLACED[@]}"
 depmod -b "$INITRD_MOD_ROOT" "$KVER"
 (cd "$WORK_DIR/initrd" && find . -print0 | sort -z | cpio -o -H newc --null --reproducible --quiet | zstd -q -T0 -9 > "$OUT_DIR/initrd.img")

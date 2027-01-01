@@ -32,6 +32,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev dwarves \
+            clang llvm libbpf-dev iptables \
             cpio zstd xz-utils squashfs-tools xorriso u-boot-tools \
             device-tree-compiler kmod rsync curl jq git python3 openssl \
             libxtables-dev cmake pkg-config libpcre2-dev libnl-genl-3-dev \
