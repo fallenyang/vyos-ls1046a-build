@@ -1,11 +1,13 @@
 name: Frontier paired promotion
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'release-candidates/*.json'
+  # Disabled automatic push trigger on fork (upstream LS1046A paired promotion).
+  # push:
+  #   branches:
+  #     - main
+  #   paths:
+  #     - 'release-candidates/*.json'
+  workflow_dispatch:
 
 permissions:
   contents: read
