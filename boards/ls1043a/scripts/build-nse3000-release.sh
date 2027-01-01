@@ -165,6 +165,8 @@ if [ ! -s "$KDIR/certs/signing_key.pem" ]; then
     rm -f "$KDIR/certs/signing_key.pem.key" "$KDIR/certs/signing_key.pem.crt"
 fi
 "$KDIR/scripts/config" --file "$KDIR/.config" --set-str CONFIG_MODULE_SIG_KEY "certs/signing_key.pem"
+"$KDIR/scripts/config" --file "$KDIR/.config" --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""
+"$KDIR/scripts/config" --file "$KDIR/.config" --set-str CONFIG_SYSTEM_REVOCATION_KEYS ""
 make -C "$KDIR" ARCH=arm64 olddefconfig
 
 sign_and_strip() {
