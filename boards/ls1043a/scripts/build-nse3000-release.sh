@@ -29,25 +29,30 @@ log() { printf '\n=== %s ===\n' "$*"; }
 verify_ko_crcs() {
     local symvers="$1"; shift
     python3 - "$symvers" "$@" <<'PY'
-import subprocess, sys
+import os, subprocess, sys
 
-symvers_path = sys.argv[1]
+symvers_paths = [p for p in sys.argv[1].split(":") if p and os.path.isfile(p)]
 kos = sys.argv[2:]
 
 symvers = {}
-with open(symvers_path, "r", encoding="utf-8", errors="replace") as fh:
-    for line in fh:
-        parts = line.split()
-        if len(parts) >= 2:
-            symvers[parts[1]] = int(parts[0], 16)
+for symvers_path in symvers_paths:
+    with open(symvers_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) >= 2:
+                symvers[parts[1]] = int(parts[0], 16)
 
 sibling_exports = set()
+export_prefixes = ("__crc_", "__ksymtab_", "__kstrtab_")
 for ko in kos:
-    out = subprocess.run(["nm", "-g", "--defined-only", ko], capture_output=True, text=True, check=True).stdout
+    out = subprocess.run(["nm", "--defined-only", ko], capture_output=True, text=True, check=True).stdout
     for line in out.splitlines():
         cols = line.split()
-        if len(cols) >= 3 and cols[2].startswith("__crc_"):
-            sibling_exports.add(cols[2][6:])
+        if len(cols) >= 3:
+            for prefix in export_prefixes:
+                if cols[2].startswith(prefix):
+                    sibling_exports.add(cols[2][len(prefix):])
+                    break
 
 mismatches = []
 missing = []
@@ -300,7 +305,7 @@ for ko in "${OOT_KOS[@]}"; do
     sign_and_strip "$ko"
 done
 verify_ko_sig "$CERT_SERIAL" "$CERT_SKID" "$KVER" "${OOT_KOS[@]}"
-verify_ko_crcs "$KDIR/Module.symvers" "${OOT_KOS[@]}"
+verify_ko_crcs "$KDIR/Module.symvers:$JOOL_DIR/src/mod/common/Module.symvers:$OOT_SRC/nat-rtsp/Module.symvers" "${OOT_KOS[@]}"
 
 # 7. Compile Cambium NSE 3000 DTB
 log "7/9 Compiling fsl-ls1043a-nse3000.dtb"
@@ -357,7 +362,7 @@ while IFS= read -r -d '' target; do
 done < <(find "$INITRD_MOD_ROOT/lib/modules/$KVER" -name '*.ko' -print0)
 verify_ko_sig "$CERT_SERIAL" "$CERT_SKID" "$KVER" "${INITRD_REPLACED[@]}"
 verify_ko_crcs "$KDIR/Module.symvers" "${INITRD_REPLACED[@]}"
-depmod -b "$INITRD_MOD_ROOT" "$KVER"
+depmod -b "$WORK_DIR/initrd" "$KVER"
 (cd "$WORK_DIR/initrd" && find . -print0 | sort -z | cpio -o -H newc --null --reproducible --quiet | zstd -q -T0 -9 > "$OUT_DIR/initrd.img")
 mkimage -A arm64 -O linux -T ramdisk -C none -n "NSE3000 initrd" -d "$OUT_DIR/initrd.img" "$OUT_DIR/uInitrd" >/dev/null
 
