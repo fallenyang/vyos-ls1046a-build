@@ -1,0 +1,352 @@
+#!/bin/bash
+# nse3000-data-bind — Cambium NSE 3000 (NXP LS1043A) shared data partition binder.
+#
+# Option B layout: VyOS itself lives in two OS-only A/B slots
+#   mmcblk0p1  LABEL=vyos-slot-a   (slot-a)
+#   mmcblk0p2  LABEL=persistence   (slot-b, primary)
+# and everything stateful lives in one shared partition
+#   mmcblk0p3  LABEL=vyos-data     (/mnt/data)
+#
+# This script makes that shared partition visible where VyOS expects the state:
+#   /mnt/data/config     -> /opt/vyatta/etc/config                  (bind)
+#   /mnt/data/container  -> /usr/lib/live/mount/persistence/container (bind)
+#
+# Both are seeded once from the slot's own copy on first boot after the split,
+# so an in-place upgrade from a per-slot layout keeps its configuration and
+# container images.
+#
+# Rollback guard: a shared config.boot written by a NEWER OS (a config schema
+# newer than the running image) can make the older slot fail its boot commit
+# ("config version is newer"), which would defeat the whole point of A/B. When
+# the shared config is newer than the running OS, the per-slot snapshot written
+# by vyos-boot-confirm-ls1043a (${DATA_MOUNT}/config-snapshots/<slot>.boot) is
+# restored instead — after archiving the newer file. A user config is NEVER
+# deleted: without a compatible snapshot the file is left untouched and a
+# warning is logged.
+#
+# Hardware gate: no-op unless /proc/device-tree/compatible contains
+# 'fsl,ls1043a', so the same squashfs is inert on the LS1046A build.
+#
+# Test hooks (defaults are the production values; only tests override them):
+#   COMPAT_PATH   CMDLINE_PATH   DATA_MOUNT   CONFIG_TARGET   PERSIST_DIR
+#   FW_ENV_SRC    FW_ENV_DST     SKIP_MOUNT   VYOS_SYS_VERSIONS_JSON
+# SKIP_MOUNT=1 assumes /mnt/data is already usable (no mount/mountpoint calls).
+
+set -u
+
+COMPAT_PATH="${COMPAT_PATH:-/proc/device-tree/compatible}"
+CMDLINE_PATH="${CMDLINE_PATH:-/proc/cmdline}"
+DATA_MOUNT="${DATA_MOUNT:-/mnt/data}"
+CONFIG_TARGET="${CONFIG_TARGET:-/opt/vyatta/etc/config}"
+PERSIST_DIR="${PERSIST_DIR:-/usr/lib/live/mount/persistence}"
+FW_ENV_SRC="${FW_ENV_SRC:-/usr/share/nse3000/fw_env.config}"
+FW_ENV_DST="${FW_ENV_DST:-/etc/fw_env.config}"
+SKIP_MOUNT="${SKIP_MOUNT:-0}"
+VYOS_SYS_VERSIONS_JSON="${VYOS_SYS_VERSIONS_JSON:-}"
+export VYOS_SYS_VERSIONS_JSON
+
+TAG="nse3000-data-bind"
+
+log_warn() {
+    if command -v logger >/dev/null 2>&1 && logger -t "$TAG" -p daemon.warn "$*" 2>/dev/null; then
+        return 0
+    fi
+    printf '%s: %s\n' "$TAG" "$*" >&2
+}
+
+log_info() {
+    if command -v logger >/dev/null 2>&1 && logger -t "$TAG" -p daemon.info "$*" 2>/dev/null; then
+        return 0
+    fi
+    return 0
+}
+
+# --- Hardware gate ------------------------------------------------------
+# Inert on every other board (including the LS1046A build of this squashfs).
+if [ ! -f "$COMPAT_PATH" ] || ! tr '\0' '\n' < "$COMPAT_PATH" | grep -qx 'fsl,ls1043a'; then
+    exit 0
+fi
+
+# --- U-Boot environment access for the NSE 3000 -------------------------
+# The stock LS1046A config points at /dev/mtd2 (QSPI NOR), which does not exist
+# on the NSE 3000 (env lives in raw eMMC at 0x500000). Replace it once; on every
+# subsequent boot the destination no longer mentions /dev/mtd2 and nothing is
+# written (zero eMMC wear).
+if [ -f "$FW_ENV_SRC" ] && { [ ! -f "$FW_ENV_DST" ] || grep -q '/dev/mtd2' "$FW_ENV_DST"; }; then
+    if mkdir -p "$(dirname "$FW_ENV_DST")" && cp "$FW_ENV_SRC" "$FW_ENV_DST"; then
+        log_info "installed NSE 3000 U-Boot env config at ${FW_ENV_DST}"
+    else
+        log_warn "failed to install ${FW_ENV_SRC} -> ${FW_ENV_DST}"
+    fi
+fi
+
+# --- Mount LABEL=vyos-data at $DATA_MOUNT -------------------------------
+if [ "$SKIP_MOUNT" != "1" ] && ! mountpoint -q "$DATA_MOUNT"; then
+    dev=""
+    i=0
+    while [ "$i" -lt 25 ]; do
+        if [ -e /dev/disk/by-label/vyos-data ]; then
+            dev="/dev/disk/by-label/vyos-data"
+            break
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+    if [ -z "$dev" ]; then
+        dev=$(blkid -L vyos-data 2>/dev/null || true)
+    fi
+    if [ -z "$dev" ]; then
+        log_warn "LABEL=vyos-data not found after 5s; keeping per-slot config and container storage"
+        exit 0
+    fi
+    mkdir -p "$DATA_MOUNT" || exit 0
+    if ! mount -t ext4 -o noatime "$dev" "$DATA_MOUNT"; then
+        log_warn "failed to mount ${dev} at ${DATA_MOUNT}; keeping per-slot config and container storage"
+        exit 0
+    fi
+    log_info "mounted ${dev} at ${DATA_MOUNT}"
+fi
+
+# Nothing below can work without a usable data mount.
+if [ ! -d "$DATA_MOUNT" ]; then
+    exit 0
+fi
+
+# --- Shared VyOS configuration -----------------------------------------
+# One-time seed from the slot's own /opt/vyatta/etc/config (only when the
+# shared copy does not exist yet — an existing shared config is authoritative).
+if [ ! -f "$DATA_MOUNT/config/config.boot" ] && [ -f "$CONFIG_TARGET/config.boot" ]; then
+    if mkdir -p "$DATA_MOUNT/config" && cp -a "$CONFIG_TARGET/." "$DATA_MOUNT/config/"; then
+        log_info "seeded shared VyOS config from ${CONFIG_TARGET}"
+    else
+        log_warn "failed to seed ${DATA_MOUNT}/config from ${CONFIG_TARGET}"
+    fi
+fi
+
+if [ "$SKIP_MOUNT" != "1" ] && [ -f "$DATA_MOUNT/config/config.boot" ] && \
+   ! mountpoint -q "$CONFIG_TARGET"; then
+    if mkdir -p "$CONFIG_TARGET" && mount --bind "$DATA_MOUNT/config" "$CONFIG_TARGET"; then
+        log_info "bound ${DATA_MOUNT}/config over ${CONFIG_TARGET}"
+    else
+        log_warn "failed to bind ${DATA_MOUNT}/config over ${CONFIG_TARGET}"
+    fi
+fi
+
+# --- Rollback schema-downgrade guard ------------------------------------
+# Restores the per-slot snapshot when the shared config.boot was written by a
+# newer config schema than the running OS. Never deletes user configuration.
+GUARD_CFG=""
+if [ "$SKIP_MOUNT" = "1" ]; then
+    GUARD_CFG="$DATA_MOUNT/config/config.boot"
+    [ -f "$GUARD_CFG" ] || GUARD_CFG="$CONFIG_TARGET/config.boot"
+else
+    GUARD_CFG="$CONFIG_TARGET/config.boot"
+    [ -f "$GUARD_CFG" ] || GUARD_CFG="$DATA_MOUNT/config/config.boot"
+fi
+
+if [ -f "$GUARD_CFG" ]; then
+    python3 - "$GUARD_CFG" "$DATA_MOUNT" "$CMDLINE_PATH" "$TAG" "${DATA_MOUNT}/config-snapshots" <<'PY' || true
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+cfg_path, data_mount, cmdline_path, tag, snap_dir = sys.argv[1:6]
+
+VERSION_RE = re.compile(r'^\s*(?://|/\*\s*===)\s*(?:vyos|vyatta)-config-version:\s*"([^"]*)"')
+
+
+def warn(msg):
+    try:
+        if subprocess.run(['logger', '-t', tag, '-p', 'daemon.warn', msg]).returncode == 0:
+            return
+    except Exception:
+        pass
+    print('%s: %s' % (tag, msg), file=sys.stderr)
+
+
+def parse_versions(text):
+    out = {}
+    for item in text.split(':'):
+        item = item.strip()
+        if '@' not in item:
+            continue
+        comp, _, ver = item.partition('@')
+        comp, ver = comp.strip(), ver.strip()
+        if comp and ver:
+            out[comp] = ver
+    return out
+
+
+def file_versions(path):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        m = VERSION_RE.search(line)
+        if m:
+            return parse_versions(m.group(1))
+    return None
+
+
+def system_versions():
+    raw = os.environ.get('VYOS_SYS_VERSIONS_JSON') or ''
+    if raw:
+        try:
+            d = json.loads(raw)
+        except Exception:
+            return None
+        if not isinstance(d, dict):
+            return None
+        return {str(k): str(v) for k, v in d.items()}
+    try:
+        from vyos.xml_ref import component_version
+    except Exception:
+        return None
+    try:
+        vers = component_version()
+        return {str(k): str(v) for k, v in dict(vers).items()}
+    except Exception:
+        return None
+
+
+def as_int(value):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def is_newer(fver, sver):
+    a, b = as_int(fver), as_int(sver)
+    if a is None or b is None:
+        # Non-numeric component versions cannot be ordered: never downgrade.
+        return False
+    return a > b
+
+
+def active_slot(path):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            cmdline = fh.read()
+    except OSError:
+        return 'slot-b'
+    if 'live-media=/dev/mmcblk0p1' in cmdline or 'persistence-label=vyos-slot-a' in cmdline:
+        return 'slot-a'
+    return 'slot-b'
+
+
+def restore_snapshot(snapshot):
+    st = os.stat(cfg_path)
+    directory = os.path.dirname(os.path.abspath(cfg_path)) or '.'
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix='.config.boot.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as out, open(snapshot, 'rb') as src:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.chown(tmp, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+        os.chmod(tmp, st.st_mode & 0o7777)
+        os.replace(tmp, cfg_path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def main():
+    sys_vers = system_versions()
+    if not sys_vers:
+        # Running OS component versions unknown: never touch the config.
+        return 0
+    file_vers = file_versions(cfg_path)
+    if not file_vers:
+        return 0
+    newer = sorted(c for c, v in file_vers.items()
+                   if c in sys_vers and is_newer(v, sys_vers[c]))
+    if not newer:
+        return 0
+
+    detail = ', '.join('%s@%s (running %s)' % (c, file_vers[c], sys_vers[c]) for c in newer)
+    slot = active_slot(cmdline_path)
+    snapshot = os.path.join(snap_dir, '%s.boot' % slot)
+
+    snap_vers = file_versions(snapshot) if os.path.isfile(snapshot) else None
+    compatible = bool(snap_vers is not None) and all(
+        not is_newer(v, sys_vers[c]) for c, v in snap_vers.items() if c in sys_vers)
+
+    if not compatible:
+        warn('shared config %s is newer than running OS (%s) but no compatible '
+             '%s snapshot exists; leaving config untouched' % (cfg_path, detail, slot))
+        return 0
+
+    try:
+        os.makedirs(snap_dir, exist_ok=True)
+        archive = os.path.join(snap_dir, 'newer-%s.boot' % time.strftime('%Y%m%d-%H%M%S'))
+        shutil.copy2(cfg_path, archive)
+        restore_snapshot(snapshot)
+    except Exception as exc:
+        warn('failed to roll back %s to %s: %s' % (cfg_path, snapshot, exc))
+        return 0
+
+    warn('NEWER config detected (%s): archived %s -> %s and restored %s snapshot %s'
+         % (detail, cfg_path, archive, slot, snapshot))
+    return 0
+
+
+try:
+    sys.exit(main())
+except SystemExit:
+    raise
+except Exception as exc:  # never break boot on a guard bug
+    warn('schema-downgrade guard error: %s' % exc)
+    sys.exit(0)
+PY
+fi
+
+# --- Shared Podman container storage -----------------------------------
+# VyOS/Podman keeps its store under the persistence mount
+# (/usr/lib/live/mount/persistence/container). Share it across slots so images
+# survive an A/B switch instead of being re-pulled per slot.
+if [ -d "$PERSIST_DIR" ] && { [ "$SKIP_MOUNT" = "1" ] || mountpoint -q "$PERSIST_DIR"; }; then
+    if ! mkdir -p "$DATA_MOUNT/container" "$PERSIST_DIR/container"; then
+        log_warn "failed to create ${DATA_MOUNT}/container or ${PERSIST_DIR}/container"
+    else
+        # One-time seed from the slot-local store (existing shared store wins).
+        if [ ! -d "$DATA_MOUNT/container/storage" ] && [ -d "$PERSIST_DIR/container/storage" ]; then
+            if cp -a "$PERSIST_DIR/container/." "$DATA_MOUNT/container/"; then
+                log_info "seeded shared container storage from ${PERSIST_DIR}/container"
+            else
+                log_warn "failed to seed ${DATA_MOUNT}/container from ${PERSIST_DIR}/container"
+            fi
+        fi
+        if [ "$SKIP_MOUNT" != "1" ] && ! mountpoint -q "$PERSIST_DIR/container"; then
+            if mount --bind "$DATA_MOUNT/container" "$PERSIST_DIR/container"; then
+                log_info "bound ${DATA_MOUNT}/container over ${PERSIST_DIR}/container"
+            else
+                log_warn "failed to bind ${DATA_MOUNT}/container over ${PERSIST_DIR}/container"
+            fi
+        fi
+    fi
+fi
+
+exit 0

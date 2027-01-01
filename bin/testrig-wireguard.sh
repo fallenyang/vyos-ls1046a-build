@@ -41,6 +41,7 @@
 #      DUT_KIND=fdo|vendor    (vendor = OpenWrt NXP ASK; RIG_NS=$VENDOR_NS is implied; legacy alias: ask2). Hosts and key: bin/testrig-env.sh
 #      WG_PORT=eth4|eth3 (the DUT port that carries the encrypted leg; default eth4)
 #      REPS (repeat each cell/direction, summary mean/min/max/sd), DUT, DIRS, DUR, STEADY_FROM, MEASURE_TO (default DUR-1), STREAMS, WGMTU, OUTER=4|6, MODE=tcp|udp, LEN, RATE, OUT, KEEP
+#      TCP adds -C cubic for STREAMS=1, else -C bbr, unless IPERF_ARGS sets -C (see bin/testrig_iperf.py)
 #      WG_SKIP_SERVERS=1 leaves iperf servers untouched. For run, also set
 #      WG_EXTERNAL_IPERF=1 and provide the server on WG_IPERF_PORT (default 5231).
 #      FDO software and WGFP runs both require the exclusive wgfp_peer_lease reservation.
@@ -221,7 +222,7 @@ wg_dut_up(){
   k2=$($D2 'wg genkey') || return 1
   p2=$(printf '%s\n' "$k2" | $D2I 'wg pubkey') || return 1
   wg_resource_add link-dut wg_link dut create || return 1
-  printf '%s\n' "$k1" | duti "sudo wg set wg0 private-key /dev/stdin listen-port $WGP peer $p2 allowed-ips $TI4/32,$TI6/128 endpoint $EP" || return 1
+  printf '%s\n' "$k1" | duti "sudo sh -c 'cat | wg set wg0 private-key /dev/stdin listen-port $WGP peer $p2 allowed-ips $TI4/32,$TI6/128 endpoint $EP'" || return 1
   dut "sudo ip addr add 10.99.200.1/24 dev wg0 && sudo ip -6 addr add fd99:200::1/64 dev wg0 && sudo ip link set wg0 mtu $WGMTU up" || return 1
   # WG_THREADED=0|1 overrides wg0's threaded NAPI (6.18 defaults to 1, the vendor 6.12 kernel to 0); the value read back is printed
   if [ -n "${WG_THREADED:-}" ]; then
@@ -234,7 +235,7 @@ wg_dut_up(){
     dut "for p in \$(pgrep -f 'napi/wg0'); do sudo taskset -cp $WG_NAPI_CPU \$p >/dev/null || exit 1; done; echo napi/wg0 pinned to cpu$WG_NAPI_CPU: \$(pgrep -f 'napi/wg0' | wc -l) 'thread(s)'" >&2 || return 1
   fi
   wg_resource_add link-far wg_link far create || return 1
-  printf '%s\n' "$k2" | $D2I "$NSX wg set wg0 private-key /dev/stdin listen-port $WGP peer $p1 allowed-ips 10.99.200.1/32,$PSUB4,fd99:200::1/128,$PSUB6 endpoint $FAR_EP" || return 1
+  printf '%s\n' "$k2" | $D2I "$NSX sh -c 'cat | wg set wg0 private-key /dev/stdin listen-port $WGP peer $p1 allowed-ips 10.99.200.1/32,$PSUB4,fd99:200::1/128,$PSUB6 endpoint $FAR_EP'" || return 1
   $D2 "$NSX ip addr add $TI4/24 dev wg0 && $NSX ip -6 addr add $TI6/64 dev wg0 && $NSX ip link set wg0 mtu $WGMTU up" || return 1
   for route in far4 plain4 far6 plain6; do
     wg_resource_add "route-$route" wg_route "$route" add || return 1
@@ -298,10 +299,10 @@ wg_direct_up(){   # dell1 <-> dell2 over enp2s0 (no DUT); root namespaces
   k2=$($DD2 'wg genkey') || return 1
   p2=$(printf '%s\n' "$k2" | $DD2I 'wg pubkey') || return 1
   wg_resource_add link-direct1 wg_link direct1 create || return 1
-  printf '%s\n' "$k1" | $DD1I "sudo wg set wgd private-key /dev/stdin listen-port $WGPD peer $p2 allowed-ips 10.99.201.113/32 endpoint 10.99.99.113:$WGPD" || return 1
+  printf '%s\n' "$k1" | $DD1I "sudo sh -c 'cat | wg set wgd private-key /dev/stdin listen-port $WGPD peer $p2 allowed-ips 10.99.201.113/32 endpoint 10.99.99.113:$WGPD'" || return 1
   $DD1 "sudo ip addr add 10.99.201.112/24 dev wgd && sudo ip link set wgd mtu $WGMTU up" || return 1
   wg_resource_add link-direct2 wg_link direct2 create || return 1
-  printf '%s\n' "$k2" | $DD2I "sudo wg set wgd private-key /dev/stdin listen-port $WGPD peer $p1 allowed-ips 10.99.201.112/32 endpoint 10.99.99.112:$WGPD" || return 1
+  printf '%s\n' "$k2" | $DD2I "sudo sh -c 'cat | wg set wgd private-key /dev/stdin listen-port $WGPD peer $p1 allowed-ips 10.99.201.112/32 endpoint 10.99.99.112:$WGPD'" || return 1
   $DD2 "sudo ip addr add 10.99.201.113/24 dev wgd && sudo ip link set wgd mtu $WGMTU up"
 }
 
@@ -424,14 +425,15 @@ preflight(){
 }
 
 # ---------- measurement ----------
-parse(){ PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" python3 - "$1" "$STEADY_FROM" "$MODE" "$2" "$DUR" "${MEASURE_TO:-$((DUR-1))}" "$STREAMS" <<'PY'
+parse(){ PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" python3 - "$1" "$STEADY_FROM" "$MODE" "$2" "$DUR" "${MEASURE_TO:-$((DUR-1))}" "$STREAMS" "${IPERF_ARGS:-}" <<'PY'
 import json,math,sys
-from testrig_iperf import measure_tcp, report_json
+from testrig_iperf import expected_congestion, measure_tcp, report_json
 try:
     j=json.load(open(sys.argv[1]))
     if sys.argv[3]!="udp":
         report=measure_tcp(j, float(sys.argv[5]), float(sys.argv[2]), float(sys.argv[6]),
-                           direction=sys.argv[4], streams=int(sys.argv[7]))
+                           direction=sys.argv[4], streams=int(sys.argv[7]),
+                           congestion=expected_congestion(sys.argv[7], sys.argv[8]))
         report_json(sys.argv[1], report)
     elif j.get("error"):
         print("0 0 0"); sys.exit()
@@ -504,6 +506,7 @@ run_cell(){
     case $dir in up) flag="";; down) flag="-R";; bidir) flag="--bidir";; esac
     win=$((DUR-STEADY_FROM-2)); tag="$name-$dir-r$rep"
     local udp=""; [ "$MODE" = udp ] && udp="-u -b $RATE -l $LEN"
+    local cc; cc=$(python3 "$HERE/testrig_iperf.py" cc-arg "$STREAMS" "${IPERF_ARGS:-}" ${udp:+udp}) || return 1
     # The direct cell uses a root-namespace server; DUT cells use the rig namespace.
     if [ "$kind" = direct ]; then server_select direct || return 1; else server_select tunnel || return 1; fi
     for attempt in 1 2 3; do
@@ -528,7 +531,7 @@ EOS
     fi
     sp=$!
     pp=""; if [ "${PROF:-0}" = 1 ]; then dut_prof $STEADY_FROM $win > "$J/$tag.prof" & pp=$!; fi
-    $D1 "$NSC timeout --signal=TERM --kill-after=5s ${WG_CLIENT_TIMEOUT}s iperf3 -c $b -B $a -p $IPERF_P -P $STREAMS -t $DUR -i 1 -Z -J ${IPERF_ARGS:-} $flag $udp" > "$J/$tag.json" &
+    $D1 "$NSC timeout --signal=TERM --kill-after=5s ${WG_CLIENT_TIMEOUT}s iperf3 -c $b -B $a -p $IPERF_P -P $STREAMS -t $DUR -i 1 -Z -J ${IPERF_ARGS:-} $cc $flag $udp" > "$J/$tag.json" &
     client_status=0; wait $! || client_status=$?
     stat_status=0; wait $sp || stat_status=$?
     wgfp_counter_sample "$name" "$dir" "$rep" after "$attempt" || return 1

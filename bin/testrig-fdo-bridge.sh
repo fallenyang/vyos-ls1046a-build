@@ -16,8 +16,12 @@
 #   OUTDIR=<matrix run dir>   required in run mode; writes bridge-<mtu>.csv + json-bridge/
 #   MTUS="1500 9000"          space-separated MTUs (default: "1500 9000", or "1500" with RIG_NS)
 #   BRIDGE_OFFLOAD=1          1 (HW offload, default) or 0 (SW bridge baseline)
+#   FDO_MODE=s1               s1 (default) or s0: each MTU phase disarms 0x10/0x11 via
+#                             testrig-fdo-mode.sh s0 and restores s1 before any 9k transition
+#   FB_FEARM_TAG=<tag>        sample fe_arm per measured phase; verdicts append to $OUTDIR/fearm.txt
 #   RIG_NS=<namespace>        use GEN_IF_NS on both generators; MTU 1500 only
 #   REPS=3 DUR=10 STEADY_FROM=3 BIDIR_DUR=20 BIDIR_STEADY_FROM=12 STREAMS=8
+#                             (adds -C cubic for STREAMS=1, else -C bbr, unless IPERF_ARGS sets -C; bin/testrig_iperf.py)
 #   RIG_PARITY=1              applies matched profile from bin/testrig-parity-profile.sh
 set -Eeuo pipefail
 
@@ -42,6 +46,9 @@ fi
 
 BRIDGE_OFFLOAD=${BRIDGE_OFFLOAD:-1}
 case "$BRIDGE_OFFLOAD" in 0|1) ;; *) echo "ERROR: BRIDGE_OFFLOAD must be 0 or 1" >&2; exit 2 ;; esac
+FDO_MODE=${FDO_MODE:-s1}
+case "$FDO_MODE" in s0|s1) ;; *) echo "ERROR: FDO_MODE must be s0 or s1" >&2; exit 2 ;; esac
+CUR_WANT=on   # fe_arm state the run currently expects on 0x10/0x11; off only inside an S0 phase
 
 MTUS_DEFAULT="1500 9000"
 if [ -n "$RIG_NS" ]; then MTUS_DEFAULT=1500; fi
@@ -78,6 +85,8 @@ for _n in "$REPS" "$DUR" "$STEADY_FROM" "$BIDIR_DUR" "$BIDIR_STEADY_FROM" "$STRE
 done
 (( REPS > 0 && STREAMS > 0 && DUR > STEADY_FROM && BIDIR_DUR > BIDIR_STEADY_FROM )) ||
   { echo "ERROR: invalid duration, steady window, streams or repetitions" >&2; exit 2; }
+CC_ARG=$(python3 "$HERE/testrig_iperf.py" cc-arg "$STREAMS" "$IPERF_ARGS")
+CC_EXPECT=$(python3 "$HERE/testrig_iperf.py" cc-expect "$STREAMS" "$IPERF_ARGS")
 if [ -n "$MEASURE_TO" ]; then
   [[ $MEASURE_TO =~ ^[0-9]+$ ]] && (( MEASURE_TO > STEADY_FROM )) ||
     { echo "ERROR: invalid MEASURE_TO: $MEASURE_TO" >&2; exit 2; }
@@ -143,13 +152,17 @@ if [ "$MODE" = run ]; then
 fi
 
 fe_state(){ d "sudo cat $PCD/fe_arm"; }
-armed_check(){
+armed_check(){ # expects CUR_WANT (on|off) on 0x10/0x11; a faulted FE always fails
   local state armed
   state=$(fe_state) || return 1
   armed=$(grep '^Armed ports:' <<<"$state" || true)
   grep -qx 'Faulted ports: (none)' <<<"$state" || return 1
   grep -qx 'FE fault/staging: no' <<<"$state" || return 1
-  [[ " $armed " == *" 0x10 "* && " $armed " == *" 0x11 "* ]]
+  if [ "$CUR_WANT" = on ]; then
+    [[ " $armed " == *" 0x10 "* && " $armed " == *" 0x11 "* ]]
+  else
+    [[ " $armed " != *" 0x10 "* && " $armed " != *" 0x11 "* ]]
+  fi
 }
 dut_mtus(){ d "cat /sys/class/net/eth3/mtu /sys/class/net/eth4/mtu" | paste -sd' '; }
 dut_masters(){
@@ -298,7 +311,27 @@ verify_bridge_quiesced(){
   [ "$(dut_masters)" = "- -" ] || { echo "ERROR: eth3/eth4 still mastered: $(dut_masters)" >&2; return 1; }
   recs=$(bridge_recs)
   [ "${recs:-1}" = "0" ] || { echo "ERROR: $recs leftover bridge FE records after teardown" >&2; return 1; }
-  armed_check || { echo "ERROR: fe_arm is not clean and armed on 0x10/0x11 after bridge teardown" >&2; return 1; }
+  armed_check || { echo "ERROR: fe_arm is not clean and in the expected ($CUR_WANT) state on 0x10/0x11 after bridge teardown" >&2; return 1; }
+}
+
+S0_SET=0
+SAMPLING=""
+fearm_stop(){ # append the sampler verdict for the measured phase to $RUN/fearm.txt
+  [ -n "$SAMPLING" ] || return 0
+  local tag=$SAMPLING
+  SAMPLING=""
+  "$HERE/testrig-fdo-mode.sh" sample-stop "$tag" "$FDO_MODE" >> "$RUN/fearm.txt" || true
+}
+mode_s0(){
+  S0_SET=1
+  CUR_WANT=off
+  "$HERE/testrig-fdo-mode.sh" s0
+}
+mode_restore(){ # S1 again before testrig-fdo-9k.sh down/up, which require configured, armed offload
+  [ "$S0_SET" = 1 ] || return 0
+  "$HERE/testrig-fdo-mode.sh" s1 || return 1
+  S0_SET=0
+  CUR_WANT=on
 }
 
 cleanup(){
@@ -333,6 +366,8 @@ cleanup(){
     fi
     HAVE_PCD_SNAP=0
   fi
+  fearm_stop
+  mode_restore || clean_rc=1
   if [ "$JUMBO_UP" = 1 ]; then
     if "$HERE/testrig-fdo-9k.sh" down; then
       JUMBO_UP=0
@@ -411,7 +446,7 @@ df_probe_bridge(){
   g1 "ping -M do -c 3 -W 2 -s $s4 -I $A1 $A2 >/dev/null" || die "MTU $m IPv4 DF ping g1->g2 failed"
   g2 "ping -M do -c 3 -W 2 -s $s4 -I $A2 $A1 >/dev/null" || die "MTU $m IPv4 DF ping g2->g1 failed"
   ok=0
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     if g1 "ping -6 -c 1 -W 1 -s 56 -I $B1 $B2 >/dev/null"; then ok=1; break; fi
     sleep 1
   done
@@ -430,7 +465,15 @@ for m in "${MTU_LIST[@]}"; do
     armed_check || die "fe_arm not armed after testrig-fdo-9k.sh up"
   fi
 
-  # Capture per-phase PCD baseline after any MTU transition (before bridge join)
+  if [ "$FDO_MODE" = s0 ]; then
+    mode_s0
+  fi
+  if [ -n "${FB_FEARM_TAG:-}" ]; then
+    "$HERE/testrig-fdo-mode.sh" sample-start "$FB_FEARM_TAG-$m"
+    SAMPLING="$FB_FEARM_TAG-$m"
+  fi
+
+  # Capture per-phase PCD baseline after any MTU transition and mode switch (before bridge join)
   # so bridge join->leave is verified byte-exact without false diffs from
   # testrig-fdo-9k.sh's disengage/re-engage MURAM freelist swaps.
   HAVE_PCD_SNAP=0
@@ -439,7 +482,7 @@ for m in "${MTU_LIST[@]}"; do
     HAVE_PCD_SNAP=1
   fi
 
-  say "creating non-destructive bridge $BR (eth3+eth4, MTU $m, bridge_offload=$BRIDGE_OFFLOAD)"
+  say "creating non-destructive bridge $BR (eth3+eth4, MTU $m, bridge_offload=$BRIDGE_OFFLOAD, $FDO_MODE)"
   CREATED_BR=1
   d "set -e
      sudo ip link add $BR type bridge vlan_filtering 0
@@ -448,11 +491,11 @@ for m in "${MTU_LIST[@]}"; do
      sudo ip link set eth4 master $BR
      sudo ip link set $BR up"
   sleep 3
-  armed_check || die "fe_arm faulted or disarmed after joining $BR"
+  armed_check || die "fe_arm faulted or left the $FDO_MODE state after joining $BR"
   df_probe_bridge "$m"
 
   out="$RUN/bridge-$m.csv"
-  echo "ts,mtu,fam,dir,rep,gbps,dut_busy" > "$out"
+  echo "ts,mtu,fam,dir,rep,gbps,dut_busy,hw_hits" > "$out"
 
   for fam in 4 6; do
     if [ "$fam" = 4 ]; then src=$A1; dst=$A2; else src=$B1; dst=$B2; fi
@@ -466,30 +509,38 @@ for m in "${MTU_LIST[@]}"; do
         j="$RUN/json-bridge/bridge-$m-v$fam-$dir-r$r.json"
         h0=$(bridge_hits)
         c0=$(dut_cpu)
-        g1 "timeout $((t + 30)) iperf3 -c $dst -B $src -p $IPERF_PORT -P $STREAMS -t $t -i 1 -Z -J $IPERF_ARGS $f" > "$j"
+        g1 "timeout $((t + 30)) iperf3 -c $dst -B $src -p $IPERF_PORT -P $STREAMS -t $t -i 1 -Z -J $IPERF_ARGS $CC_ARG $f" > "$j"
         c1=$(dut_cpu)
         h1=$(bridge_hits)
         dh=$(( ${h1:-0} - ${h0:-0} ))
-        gb=$(python3 - "$j" "$sf" "${MEASURE_TO:-}" <<'PY'
+        gb=$(python3 - "$HERE" "$j" "$t" "$sf" "${MEASURE_TO:-}" "$dir" "$STREAMS" "$CC_EXPECT" <<'PY'
 import json, sys
-j = json.load(open(sys.argv[1]))
-sf = float(sys.argv[2])
-mt = float(sys.argv[3]) if sys.argv[3] else None
-iv = [
-    i for i in j.get("intervals", [])
-    if i["sum"]["start"] >= sf - 0.01 and (mt is None or i["sum"]["end"] <= mt + 0.05)
-]
-v = [
-    i["sum"]["bits_per_second"] + i.get("sum_bidir_reverse", {}).get("bits_per_second", 0)
-    for i in iv
-]
-print("%.3f" % (sum(v) / len(v) / 1e9 if v else 0))
+sys.path.insert(0, sys.argv[1])
+import testrig_iperf
+
+j_path, dur, sf, mt_raw, direction, streams, cc_expect = sys.argv[2:9]
+data = json.load(open(j_path))
+mt = float(mt_raw) if mt_raw else None
+try:
+    rep = testrig_iperf.measure_tcp(
+        data,
+        float(dur),
+        float(sf),
+        mt,
+        direction=direction,
+        streams=int(streams),
+        congestion=cc_expect or None,
+    )
+except ValueError as exc:
+    sys.exit(f"ERROR: {exc}")
+testrig_iperf.report_json(j_path, rep)
+print("%.3f" % rep["gbps"])
 PY
-)
+) || die "invalid iperf3 result for bridge mtu $m v$fam $dir r$r (see $j)"
         b=$(busy_pct "$c0" "$c1")
         printf 'bridge mtu %-4s v%s %-5s r%s %7s Gbit/s  DUT busy %5s%%  hw_hits %d\n' \
           "$m" "$fam" "$dir" "$r" "$gb" "$b" "$dh"
-        echo "$(date +%H:%M:%S),$m,$fam,$dir,$r,$gb,$b" >> "$out"
+        echo "$(date +%H:%M:%S),$m,$fam,$dir,$r,$gb,$b,$dh" >> "$out"
       done
     done
   done
@@ -505,6 +556,8 @@ PY
     fi
     HAVE_PCD_SNAP=0
   fi
+  fearm_stop
+  mode_restore || die "cannot restore S1 after the S0 MTU $m phase"
 
   if [ "$m" = 9000 ]; then
     say "restoring MTU 1500 via testrig-fdo-9k.sh down"

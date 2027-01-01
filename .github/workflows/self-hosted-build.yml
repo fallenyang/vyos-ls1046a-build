@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       BUILD_BY:
-        description: 'Builder identifier (auto: mihakralj@users.noreply.github.com)'
+        description: 'Builder identifier (auto: <repository owner>@users.noreply.github.com)'
         default: ''
       build_version:
         description: 'Build version, or a reserved shared UTC stamp YYYY.MM.DD-HHMM for an unpublished rolling/trixie pair'
@@ -33,7 +33,7 @@ on:
         type: boolean
         default: false
       coderabbit:
-        description: 'Opt in to CodeRabbit CLI review on candidate builds; publish builds also enable it when CODERABBIT_KEY is configured'
+        description: 'Run one CodeRabbit review; use once per release, on the final rolling candidate'
         type: boolean
         default: false
 
@@ -80,7 +80,7 @@ jobs:
 
       - name: Azure Login
         if: steps.probe.outputs.online != 'true'
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
 
@@ -132,6 +132,9 @@ jobs:
       contents: write
       actions: read          # notify reads failed-job logs for the Discord summary
       security-events: write # upload pre-compile SARIF to GitHub Code Scanning
+      id-token: write        # publish signs build-provenance attestations (Sigstore OIDC)
+      attestations: write    # publish stores the ISO/SBOM attestations
+      copilot-requests: write # AI release notes and Discord summaries via Copilot CLI
     with:
       runs_on: ARM64-runner2
       BUILD_BY: ${{ github.event.inputs.BUILD_BY }}
@@ -146,7 +149,6 @@ jobs:
       MINISIGN_PRIVATE_KEY: ${{ secrets.MINISIGN_PRIVATE_KEY }}
       DISCORD_BOT_KEY: ${{ secrets.DISCORD_BOT_KEY }}
       OPENROUTER_KEY: ${{ secrets.OPENROUTER_KEY }}
-      CODERABBIT_KEY: ${{ secrets.CODERABBIT_KEY }}
       SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
 
   # NOTE: VM deallocation is intentionally NOT a CI step. The VM runs a

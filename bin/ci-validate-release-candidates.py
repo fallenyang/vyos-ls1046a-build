@@ -20,11 +20,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ci_release_scan import release_scan_passed
+from ci_release_scan import manifest_vyos_1x_commit, release_scan_passed
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_KEY = ROOT / "data/vyos-ls1046a.minisign.pub"
-MINISIGN = Path(shutil.which("minisign") or ROOT / "bin/minisign")
+MINISIGN = Path(shutil.which("minisign") or "minisign")
 RELEASE_ID_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}-\d{4}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -114,12 +114,14 @@ def validate_channel(
     checksum = artifact_dir / f"{stem}.iso.sha256"
     manifest_path = artifact_dir / f"{stem}.release-manifest.json"
     manifest_sig = artifact_dir / f"{stem}.release-manifest.json.minisig"
+    spdx_path = artifact_dir / f"{stem}.spdx.json"
     for path, label in (
         (iso, f"{channel} ISO"),
         (iso_sig, f"{channel} ISO signature"),
         (checksum, f"{channel} ISO checksum"),
         (manifest_path, f"{channel} release manifest"),
         (manifest_sig, f"{channel} manifest signature"),
+        (spdx_path, f"{channel} SPDX SBOM"),
         (qualification_path, f"{channel} qualification record"),
         (scan_report_path, f"{channel} assembled-source scan report"),
     ):
@@ -129,6 +131,25 @@ def validate_channel(
         return None
 
     iso_sha = sha256_file(iso)
+    if spdx_path.is_file() and not spdx_path.is_symlink():
+        spdx = read_json(spdx_path, f"{channel} SPDX SBOM", errors)
+        if spdx is not None:
+            image_pkgs = [
+                pkg for pkg in (spdx.get("packages") or [])
+                if isinstance(pkg, dict) and pkg.get("SPDXID") == "SPDXRef-Image"
+            ]
+            checksums = image_pkgs[0].get("checksums") if len(image_pkgs) == 1 else None
+            if (
+                spdx.get("spdxVersion") != "SPDX-2.3"
+                or not isinstance(checksums, list)
+                or not any(
+                    isinstance(c, dict)
+                    and c.get("algorithm") == "SHA256"
+                    and c.get("checksumValue") == iso_sha
+                    for c in checksums
+                )
+            ):
+                errors.append(f"{channel} SPDX SBOM does not record matching ISO SHA-256")
     if checksum.is_file() and not checksum.is_symlink():
         try:
             checksum_text = checksum.read_text(encoding="ascii").strip()
@@ -204,8 +225,11 @@ def validate_channel(
             elif source_commit != expected_commit:
                 errors.append(f"{channel} manifest commit does not match the expected source commit")
             vyos_build_commit = str(revisions.get("vyos_build_commit") or "")
-            vyos_1x = revisions.get("vyos_1x")
-            vyos_1x_commit = str(vyos_1x.get("pinned_commit") or "") if isinstance(vyos_1x, dict) else ""
+            vyos_1x_commit = manifest_vyos_1x_commit(revisions, channel)
+            if not COMMIT_RE.fullmatch(vyos_build_commit):
+                errors.append(f"{channel} manifest must record a full vyos-build commit SHA")
+            if not vyos_1x_commit:
+                errors.append(f"{channel} manifest must record a full vyos-1x commit SHA")
 
     if scan is not None:
         if scan.get("passed") is not True:

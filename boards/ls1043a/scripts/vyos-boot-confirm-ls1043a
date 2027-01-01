@@ -13,7 +13,13 @@
 set -u
 
 FW_ENV_CONFIG="/etc/fw_env.config"
-COMPAT="/proc/device-tree/compatible"
+COMPAT="${COMPAT_PATH:-/proc/device-tree/compatible}"
+STATUS_FILE="${STATUS_FILE:-/tmp/vyos-config-status}"
+# Shared-data test hooks (production defaults; only overridden by host tests).
+CMDLINE_PATH="${CMDLINE_PATH:-/proc/cmdline}"
+DATA_MOUNT="${DATA_MOUNT:-/mnt/data}"
+CONFIG_FILE="${CONFIG_FILE:-/opt/vyatta/etc/config/config.boot}"
+SKIP_MOUNT="${SKIP_MOUNT:-0}"
 
 if [ ! -f "$COMPAT" ] || ! tr '\0' '\n' < "$COMPAT" | grep -qE 'cambium,nse3000|fsl,ls1043a'; then
     exit 0
@@ -23,12 +29,12 @@ MODE="${1:-timer}"
 
 if [ "$MODE" = "--shutdown" ]; then
     # Do not block shutdown or confirm boot if VyOS never finished initializing.
-    [ -f /tmp/vyos-config-status ] || exit 0
+    [ -f "$STATUS_FILE" ] || exit 0
 else
     # Wait up to 120s for VyOS config commit and a login path.
     waited=0
     while [ "$waited" -lt 120 ]; do
-        if [ -f /tmp/vyos-config-status ] && \
+        if [ -f "$STATUS_FILE" ] && \
            (systemctl is-active --quiet serial-getty@ttyS0.service 2>/dev/null || \
             systemctl is-active --quiet ssh.service 2>/dev/null || \
             systemctl is-active --quiet sshd.service 2>/dev/null); then
@@ -38,12 +44,52 @@ else
         waited=$((waited + 2))
     done
 
-    if [ ! -f /tmp/vyos-config-status ]; then
+    if [ ! -f "$STATUS_FILE" ]; then
         logger -t vyos-boot-confirm-ls1043a -p daemon.warn \
             "VyOS config commit did not finish within 120s; leaving U-Boot trial counter armed"
         exit 1
     fi
 fi
+
+# --- Per-slot config snapshot on the shared data partition ----------------
+# The shared config (LABEL=vyos-data) is authoritative across slots, so the
+# rollback guard in nse3000-data-bind needs a per-slot copy it knows the older
+# OS can read. Refreshed only after a healthy boot, and ONLY when the content
+# actually changed (cmp -s) so steady-state boots write nothing (zero eMMC
+# wear). Atomic: temp file in the same directory + mv -f.
+snapshot_config() {
+    local slot snap tmp
+
+    case "$(tr '\0' '\n' < "$CMDLINE_PATH" 2>/dev/null || true)" in
+        *'live-media=/dev/mmcblk0p1'*|*'persistence-label=vyos-slot-a'*) slot="slot-a" ;;
+        *) slot="slot-b" ;;
+    esac
+
+    if [ "$SKIP_MOUNT" != "1" ]; then
+        mountpoint -q "$DATA_MOUNT" 2>/dev/null || return 0
+    fi
+    [ -r "$CONFIG_FILE" ] || return 0
+
+    mkdir -p "$DATA_MOUNT/config-snapshots" 2>/dev/null || return 0
+    snap="$DATA_MOUNT/config-snapshots/${slot}.boot"
+
+    if [ -f "$snap" ] && cmp -s "$CONFIG_FILE" "$snap"; then
+        return 0
+    fi
+
+    tmp="$DATA_MOUNT/config-snapshots/.${slot}.boot.tmp.$$"
+    if cp -p "$CONFIG_FILE" "$tmp" 2>/dev/null && mv -f "$tmp" "$snap"; then
+        logger -t vyos-boot-confirm-ls1043a -p daemon.info \
+            "Updated shared config snapshot ${snap} (${slot})"
+    else
+        rm -f "$tmp" 2>/dev/null || true
+        logger -t vyos-boot-confirm-ls1043a -p daemon.warn \
+            "Failed to update shared config snapshot ${snap}"
+    fi
+    return 0
+}
+
+snapshot_config
 
 if ! command -v fw_printenv >/dev/null 2>&1 || \
    ! command -v fw_setenv >/dev/null 2>&1 || \

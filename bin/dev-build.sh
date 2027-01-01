@@ -215,11 +215,11 @@ _find_iso() {
     # Fall back to gh release.
     command -v gh >/dev/null || die "No local ISO and gh not installed — pass <iso> explicitly"
     info "Downloading newest GitHub release ISO …"
-    cand=$(gh release view --repo mihakralj/vyos-ls1046a-build --json assets \
+    cand=$(gh release view --repo hw-offload/vyos-ls1046a-build --json assets \
             --jq '.assets[] | select(.name|endswith("-arm64.iso")) | .name' | head -1)
     [ -n "$cand" ] || die "Could not find an ISO asset in the latest release"
     if [ ! -f "/tmp/$cand" ]; then
-        gh release download --repo mihakralj/vyos-ls1046a-build --pattern "$cand" --dir /tmp
+        gh release download --repo hw-offload/vyos-ls1046a-build --pattern "$cand" --dir /tmp
     fi
     echo "/tmp/$cand"
 }
@@ -314,7 +314,7 @@ cmd_iso() {
     info "Built: $iso_name ($(du -h "$iso" | cut -f1))"
 
     [[ -f "$iso.minisig" ]] || die "Missing ISO signature: $iso.minisig"
-    "$REPO_ROOT/bin/minisign" -Vm "$iso" -x "$iso.minisig" \
+    minisign -Vm "$iso" -x "$iso.minisig" \
         -p "$REPO_ROOT/data/vyos-ls1046a.minisign.pub" || die "ISO signature verification failed"
 
     local remote_dir="$TFTP_DIR_REMOTE/iso" remote_cmd

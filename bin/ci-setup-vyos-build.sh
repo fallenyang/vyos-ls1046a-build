@@ -89,7 +89,7 @@ GITATTR
 # on context drift). Idempotent: skip patches that reverse-apply cleanly,
 # treating that as "already merged upstream".
 for p in data/vyos-build-005-add_vim_link.patch data/vyos-build-007-no_sbsign.patch data/vyos-build-009-eatmydata-bootstrap.patch data/vyos-build-010-persist-chroot.patch \
-         data/vyos-build-017-qemu-secure-boot-issuer-rows.patch; do
+         data/vyos-build-017-qemu-secure-boot-issuer-rows.patch data/vyos-build-018-strip-keep-pinned-packages.patch; do
   if [[ ${p##*/} == vyos-build-017-* ]] &&
      grep -Fq "c.expect('Issuer: ')" vyos-build/scripts/check-qemu-install &&
      ! grep -Fq 'grubx64\.efi' vyos-build/scripts/check-qemu-install; then
@@ -149,34 +149,33 @@ else
   echo "### build-vyos-image vyos-1x checkout fallback already present (or file missing) — skipping"
 fi
 
-### build-vyos-image: stamp the release train as `trixie`.
+### build-vyos-image: stamp what the login banner shows (vyos-1x-012).
 #
-# defaults.toml sets release_train = "rolling", which build-vyos-image writes
-# into version.json (`show version`, "Release train") and os-release. It is
-# also the APT suite the VyOS repository pin matches (`Pin: release n=`), so
-# the config value must stay `rolling`; only the displayed stamp changes.
+# vyos-build is on a detached commit, so its own branch name is useless, and
+# its bug tracker is upstream's. The release train keeps upstream's value.
 # Count-gated and idempotent via the sentinel.
-# -rolling keeps upstream's stamp.
-if [ "${RELEASE_CHANNEL:-trixie}" = trixie ] && [ -f "$BVI" ] && ! grep -q 'LS1046A-trixie-train' "$BVI"; then
-  python3 - "$BVI" <<'PYTRAIN'
+if [ -f "$BVI" ] && ! grep -q 'LS1046A-build-stamp' "$BVI"; then
+  python3 - "$BVI" "${GITHUB_REF_NAME:-}" <<'PYSTAMP'
 import sys
-path = sys.argv[1]
+path, branch = sys.argv[1:]
 s = open(path).read()
 reps = [
-    ("'release_train': build_config['release_train'],",
-     "'release_train': 'trixie',  # LS1046A-trixie-train", 1),
-    ("({build_config['release_train']})", "(trixie)", 2),
+    ("'build_branch': git_branch,",
+     f"'build_branch': {branch!r},  # LS1046A-build-stamp\n"
+     "            'debian_distribution': build_config['debian_distribution'],"),
+    ("'bugtracker_url': build_config['bugtracker_url'],",
+     "'bugtracker_url': 'https://github.com/hw-offload/vyos-ls1046a-build/issues',"),
 ]
-for old, new, want in reps:
-    if s.count(old) != want:
-        sys.stderr.write(f'FATAL: expected {want} x {old!r}, found {s.count(old)}\n')
+for old, new in reps:
+    if s.count(old) != 1:
+        sys.stderr.write(f'FATAL: expected 1 x {old!r}, found {s.count(old)}\n')
         sys.exit(1)
     s = s.replace(old, new)
 open(path, 'w').write(s)
-print('### Patched build-vyos-image release train stamp to trixie')
-PYTRAIN
+print('### Stamped build-vyos-image: branch, Debian release and bug tracker')
+PYSTAMP
 else
-  echo "### build-vyos-image train stamp: ${RELEASE_CHANNEL:-trixie} (trixie stamp present, not wanted, or file missing)"
+  echo "### build-vyos-image stamp already present (or file missing) — skipping"
 fi
 
 ### Remove --uefi-secure-boot from grub-install
@@ -478,6 +477,7 @@ cp board/systemd/ls1046a-console.service "$CHROOT/etc/systemd/system/ls1046a-con
 ### the NXP SDK fsl_dpa pr_err spam at T+62-64s that otherwise buries
 ### the login prompt on ttyS0. Applied by systemd-sysctl.service.
 mkdir -p "$CHROOT/etc/sysctl.d"
+cp board/scripts/90-ls1046a-default-qdisc.conf "$CHROOT/etc/sysctl.d/90-ls1046a-default-qdisc.conf"
 cp board/scripts/99-ls1046a-quiet-console.conf "$CHROOT/etc/sysctl.d/99-ls1046a-quiet-console.conf"
 
 ### Post-install helper: writes /boot/vyos.env + one-time U-Boot env setup
@@ -498,6 +498,34 @@ chmod +x "$CHROOT/usr/local/bin/vyos-boot-confirm"
 cp board/systemd/vyos-boot-confirm.service "$CHROOT/etc/systemd/system/vyos-boot-confirm.service"
 cp board/systemd/vyos-boot-confirm.timer "$CHROOT/etc/systemd/system/vyos-boot-confirm.timer"
 cp board/systemd/vyos-boot-confirm-shutdown.service "$CHROOT/etc/systemd/system/vyos-boot-confirm-shutdown.service"
+
+### Cambium NSE 3000 (boards/ls1043a) userspace: A/B OS-only slots +
+### shared mmcblk0p3 (LABEL=vyos-data) for config AND Podman storage.
+###
+### Staged unconditionally (the board directory is part of this tree) but
+### every unit is DT-gated, so on LS1046A hardware they are inert:
+###   nse3000-data-bind.service  ConditionPathExists + fsl,ls1043a gate in
+###                              /usr/local/bin/nse3000-data-bind
+###   nse3000-ledd.service       ConditionPathExists + ExecCondition
+###                              'cambium,nse3000'
+###   vyos-boot-confirm-ls1043a  dispatched by /usr/local/bin/vyos-boot-confirm
+###                              when fsl,ls1043a is in the DT compatible
+###   /usr/share/nse3000/fw_env.config  U-Boot env lives in raw eMMC
+###                              (/dev/mmcblk0 0x500000), NOT /dev/mtd2, so
+###                              nse3000-data-bind installs it at first boot.
+if [ -d boards/ls1043a ]; then
+  cp boards/ls1043a/scripts/nse3000-data-bind "$CHROOT/usr/local/bin/nse3000-data-bind"
+  chmod +x "$CHROOT/usr/local/bin/nse3000-data-bind"
+  cp boards/ls1043a/systemd/nse3000-data-bind.service "$CHROOT/etc/systemd/system/nse3000-data-bind.service"
+  cp boards/ls1043a/scripts/vyos-boot-confirm-ls1043a "$CHROOT/usr/local/bin/vyos-boot-confirm-ls1043a"
+  chmod +x "$CHROOT/usr/local/bin/vyos-boot-confirm-ls1043a"
+  mkdir -p "$CHROOT/usr/share/nse3000"
+  cp boards/ls1043a/boot/fw_env.config "$CHROOT/usr/share/nse3000/fw_env.config"
+  cp boards/ls1043a/scripts/nse3000-ledd "$CHROOT/usr/local/bin/nse3000-ledd"
+  chmod +x "$CHROOT/usr/local/bin/nse3000-ledd"
+  cp boards/ls1043a/systemd/nse3000-ledd.service "$CHROOT/etc/systemd/system/nse3000-ledd.service"
+  echo "### staged Cambium NSE 3000 scripts/units (boards/ls1043a)"
+fi
 
 ### Fan control: PID daemon (fan-pid) replaces lm-sensors fancontrol.
 ###
@@ -716,7 +744,10 @@ cp board/scripts/vyos-offload-fdo "$CHROOT/usr/local/bin/vyos-offload-fdo"
 cp board/scripts/vyos-offload-ask "$CHROOT/usr/local/bin/vyos-offload-ask"
 cp board/scripts/fdo-ipfix-exporter.py "$CHROOT/usr/local/bin/fdo-ipfix-exporter"
 cp board/scripts/ask-ipfix-exporter "$CHROOT/usr/local/bin/ask-ipfix-exporter"
+# T-FR-X5 read-only unified drop telemetry (specs/frontier-drop-telemetry.md).
+cp board/scripts/frontier-telemetry.py "$CHROOT/usr/local/bin/frontier-telemetry"
 chmod +x \
+  "$CHROOT/usr/local/bin/frontier-telemetry" \
   "$CHROOT/usr/local/bin/vyos-offload-fdo" \
   "$CHROOT/usr/local/bin/vyos-offload-ask" \
   "$CHROOT/usr/local/bin/pcd-snapshot" \
@@ -796,12 +827,6 @@ cp board/scripts/10-lp5812-monoledd.rules "$CHROOT/etc/udev/rules.d/10-lp5812-mo
 ### (play_startup_whistle()).  The standalone boot-complete-notify
 ### service was deleted to eliminate the systemd-ordering race over
 ### /sys/.../pwm1 between fan-pid and the notify chirp.
-
-### FQ qdisc for BBR pacing on 10G SFP+ interfaces
-cp board/scripts/fman-fq-qdisc "$CHROOT/usr/local/bin/fman-fq-qdisc"
-chmod +x "$CHROOT/usr/local/bin/fman-fq-qdisc"
-cp board/systemd/fman-fq-qdisc.service "$CHROOT/etc/systemd/system/fman-fq-qdisc.service"
-cp board/systemd/fman-fq-qdisc.tmpfiles "$CHROOT/usr/lib/tmpfiles.d/fman-fq-qdisc.conf"
 
 ### SFP TX_DISABLE handling: FDO reuses mainline phylink's SFP
 ### state machine (sfp_state_machine() drives TX_DISABLE via gpiod) — no

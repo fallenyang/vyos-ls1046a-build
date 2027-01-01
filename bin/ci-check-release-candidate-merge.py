@@ -12,12 +12,89 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ci_release_notes import read_notes
+
 RELEASE_ID_RE = re.compile(r"^\d{4}\.\d{2}\.\d{2}-\d{4}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 ROLLING_FEED_FILES = {"version.json"}
 TRIXIE_FEED_FILES = {"version-trixie.json"}
 CHANNELS = ("rolling", "trixie")
+# Paths that may change between a qualified ISO's source commit and the promotion
+# tip without altering ISO content: docs, tests, the bench harness, and CI/release
+# tooling. The exact ISO bytes are still re-verified by digest and signature; this
+# only lets the release tag sit on a newer tooling commit. Every such path is
+# reported in the shadow summary. Anything not matched here is a build input.
+TOOLING_PREFIXES = (
+    ".semgrep/",
+    "arch/",
+    "docs/",
+    "LICENSES/",
+    "perf/",
+    "plans/",
+    "specs/",
+    "tests/",
+    "bin/qual-",
+    "bin/testrig-",
+)
+TOOLING_FILES = {
+    ".codacy.yml",
+    ".coderabbit.yaml",
+    ".gitleaks.toml",
+    "bin/assemble-sources.sh",
+    "bin/ci-ai-complete.sh",
+    "bin/ci-check-coderabbit.py",
+    "bin/ci-coderabbit-review.py",
+    "bin/ci-check-coverage.py",
+    "bin/ci-check-dco.py",
+    "bin/ci-check-release-candidate-artifacts.py",
+    "bin/ci-check-release-candidate-main-scan.py",
+    "bin/ci-check-release-candidate-merge.py",
+    "bin/ci-check-release-id.py",
+    "bin/ci-codacy-report.py",
+    "bin/ci-dpkg-sbom.py",
+    "bin/ci-install-coderabbit.sh",
+    "bin/ci-install-copilot.sh",
+    "bin/ci-install-verify-tools.sh",
+    "bin/ci-lead-regression-gate.sh",
+    "bin/ci-prepare-release.py",
+    "bin/ci-publish-release-pair.py",
+    "bin/ci-sonar-badges.py",
+    "bin/ci-sonar-gate.py",
+    "bin/ci-validate-release-candidates.py",
+    "bin/ci_crypto_inventory.py",
+    "bin/ci_download_artifact.py",
+    "bin/ci_release_notes.py",
+    "bin/ci_release_scan.py",
+    "bin/dev-build.sh",
+    "bin/fdo-matrix-table.py",
+    "bin/hubitat-power-cycle.sh",
+    "bin/kernel-replay.sh",
+    "bin/kernel-roundtrip.sh",
+    "bin/local-build.sh",
+    "bin/minisign",
+    "bin/qdrant-reconcile.sh",
+    "bin/qualify-iso.py",
+    "bin/test-fixups.sh",
+    "bin/testrig_iperf.py",
+    "bin/verify-assembled.sh",
+    "bin/vpp-patch-replay.sh",
+    "sonar-project.properties",
+}
+# Workflows that produce ISO artifacts are build inputs; verification/release
+# governance workflows under .github/ may evolve between build and promotion.
+STRICT_GITHUB_FILES = {
+    ".github/workflows/auto-build.yml",
+    ".github/workflows/self-hosted-build.yml",
+}
+
+
+def is_tooling_path(path: str) -> bool:
+    if path in STRICT_GITHUB_FILES:
+        return False
+    if path.startswith(".github/"):
+        return True
+    return path.endswith(".md") or path in TOOLING_FILES or path.startswith(TOOLING_PREFIXES)
 
 
 def git_output(arguments: list[str], errors: list[str]) -> str | None:
@@ -219,6 +296,11 @@ def main(argv: list[str] | None = None) -> int:
         validated = validate_report(path, report, errors)
         if validated is None:
             continue
+        try:
+            read_notes(path.with_suffix(".md"))
+        except (OSError, RuntimeError, UnicodeDecodeError) as exc:
+            errors.append(str(exc))
+            continue
         source_commits = validated["source_commits"]
         rolling_commit = source_commits["rolling"]
         trixie_commit = source_commits["trixie"]
@@ -241,7 +323,9 @@ def main(argv: list[str] | None = None) -> int:
         unexpected = [
             item
             for item in drift
-            if item not in report_names and item not in ROLLING_FEED_FILES
+            if item not in report_names
+            and item not in ROLLING_FEED_FILES
+            and not is_tooling_path(item)
         ]
         if unexpected:
             errors.append(
@@ -256,7 +340,11 @@ def main(argv: list[str] | None = None) -> int:
         if trixie_drift_text is None:
             continue
         trixie_drift = [item for item in trixie_drift_text.split("\0") if item]
-        trixie_unexpected = [item for item in trixie_drift if item not in TRIXIE_FEED_FILES]
+        trixie_unexpected = [
+            item
+            for item in trixie_drift
+            if item not in TRIXIE_FEED_FILES and not is_tooling_path(item)
+        ]
         if trixie_unexpected:
             errors.append(
                 f"{path}: trixie differs from the ISO's source in build inputs: "
@@ -272,6 +360,10 @@ def main(argv: list[str] | None = None) -> int:
                 "main_commit": args.head_sha,
                 "allowed_differences": sorted(drift),
                 "trixie_allowed_differences": sorted(trixie_drift),
+                "tooling_differences": sorted(item for item in drift if is_tooling_path(item)),
+                "trixie_tooling_differences": sorted(
+                    item for item in trixie_drift if is_tooling_path(item)
+                ),
                 "shadow_status": "PASS",
                 "published": False,
             }

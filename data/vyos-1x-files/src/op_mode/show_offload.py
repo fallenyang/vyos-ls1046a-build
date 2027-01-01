@@ -35,14 +35,17 @@
 
 import argparse
 import json
+import os
 import socket
 import time
 from ipaddress import ip_address
 
 from tabulate import tabulate
-
-from vyos.fdo_inspection_guard import describe_inspection_bypass_status
 from vyos.configquery import ConfigTreeQuery
+from vyos.fdo_inspection_guard import (
+    describe_inspection_bypass_status,
+    get_lower_topology,
+)
 from vyos.utils.process import rc_cmd
 
 YNL = '/usr/local/bin/ynl'
@@ -54,13 +57,69 @@ FE_PORT = '/sys/kernel/debug/fman_pcd/0/fe_port'
 # static mapping fdo.ko engages against; there is no per-port family read-back
 # op in the genl family, so configured families come from the running config
 # and the live/armed indicator comes from the fe_port debugfs node.
-HW_PORT = {
+_LS1046A_HW_PORT = {
     'eth0': 0x0c,   # left RJ45  (MAC5, mgmt)
     'eth1': 0x0d,   # center RJ45 (MAC6)
     'eth2': 0x09,   # right RJ45 (MAC2)
     'eth3': 0x10,   # left SFP+  (MAC9)
     'eth4': 0x11,   # right SFP+ (MAC10)
 }
+
+# LS1043A (Cambium NSE 3000) silicon-fixed FMan MAC device-tree node -> RX
+# hardware port id. Resolved through each netdev's of_node so both the kernel
+# probe order and the NSE 3000 front-panel rename give the same hwport ids.
+_LS1043A_DT_HW_PORT = {
+    'ethernet@e0000': 0x08,   # LAN0
+    'ethernet@e2000': 0x09,   # LAN1
+    'ethernet@e4000': 0x0a,   # WAN1
+    'ethernet@e6000': 0x0b,   # WAN2
+    'ethernet@e8000': 0x0c,   # LAN2
+    'ethernet@ea000': 0x0d,   # LAN3
+}
+
+
+def _is_ls1043a(compatible_path: str = '/proc/device-tree/compatible') -> bool:
+    """Return True on an NXP LS1043A board (e.g. Cambium NSE 3000)."""
+    try:
+        with open(compatible_path, 'rb') as f:
+            return b'fsl,ls1043a' in f.read()
+    except OSError:
+        return False
+
+
+def _detect_hw_ports(sys_class_net: str = '/sys/class/net',
+                     compatible_path: str = '/proc/device-tree/compatible') -> dict:
+    """Interface name -> FMan hardware RX port id for the running board.
+
+    LS1043A: each netdev's device/of_node resolves to its exact silicon hwport
+    (ethernet@e0000..ea000 -> 0x08..0x0d), which holds for both kernel probe
+    order and the NSE 3000 front-panel rename. Probe order is used only as a
+    fallback (eth0..eth5 -> 0x08..0x0d) when no of_node matches are found.
+    LS1046A (default): the fixed five-port map.
+    """
+    if not _is_ls1043a(compatible_path):
+        return dict(_LS1046A_HW_PORT)
+
+    ports = {}
+    try:
+        entries = sorted(os.listdir(sys_class_net))
+    except OSError:
+        entries = []
+    for name in entries:
+        of_node = os.path.join(sys_class_net, name, 'device', 'of_node')
+        try:
+            dt_node = os.path.basename(os.path.realpath(of_node))
+        except OSError:
+            continue
+        hw_port = _LS1043A_DT_HW_PORT.get(dt_node)
+        if hw_port is not None:
+            ports[name] = hw_port
+    if ports:
+        return ports
+    return {f'eth{i}': 0x08 + i for i in range(6)}
+
+
+HW_PORT = _detect_hw_ports()
 # Reverse map (hw port id -> interface name) for ordered per-port listing.
 _HW_PORT_NAME = {v: k for k, v in HW_PORT.items()}
 
@@ -299,7 +358,8 @@ def show_config():
         ])
 
     headers = ['HW-Port', 'Interface', 'Offloads']
-    print('FDO hardware routing offload (NXP LS1046A FMan FE-VM)\n')
+    board = 'LS1043A' if _is_ls1043a() else 'LS1046A'
+    print(f'FDO hardware routing offload (NXP {board} FMan FE-VM)\n')
     print(tabulate(rows, headers=headers, tablefmt='simple'))
     if any('*' in r[2] for r in rows):
         print('\n* configured but not currently engaged in silicon '
@@ -322,10 +382,7 @@ def show_config():
                                     key_mangling=('-', '_'),
                                     get_first_key=True,
                                     no_tag_node_value_mangle=True) or {}
-    bridges = conf.get_config_dict(['interfaces', 'bridge'],
-                                   key_mangling=('-', '_'),
-                                   get_first_key=True,
-                                   no_tag_node_value_mangle=True) or {}
+    bridges = get_lower_topology(conf)
     firewall = conf.get_config_dict(['firewall'],
                                     key_mangling=('-', '_'),
                                     get_first_key=True,

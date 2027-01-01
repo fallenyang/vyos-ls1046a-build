@@ -12,6 +12,16 @@ MODE="${1:-timer}"
 FW_ENV_CONFIG="/etc/fw_env.config"
 
 compat="/proc/device-tree/compatible"
+
+# Cambium NSE 3000 (LS1043A) uses a different confirmation mechanism (U-Boot
+# built-in bootcount/bootlimit rollback, see boards/ls1043a). Dispatch before
+# the LS1046A gate so both boards share one /usr/local/bin/vyos-boot-confirm
+# entry point; everything below is untouched LS1046A behaviour.
+if [ -f "$compat" ] && [ -x /usr/local/bin/vyos-boot-confirm-ls1043a ] && \
+   tr '\0' '\n' < "$compat" | grep -qx 'fsl,ls1043a'; then
+    exec /usr/local/bin/vyos-boot-confirm-ls1043a "$@"
+fi
+
 if [ ! -f "$compat" ] || ! tr '\0' '\n' < "$compat" | grep -q "fsl,ls1046a"; then
     exit 0
 fi

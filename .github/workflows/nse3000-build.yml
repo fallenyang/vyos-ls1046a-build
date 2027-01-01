@@ -1,0 +1,77 @@
+name: Build Cambium NSE 3000 (LS1043A) release
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream hw-offload release tag (empty = latest rolling release)'
+        type: string
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish output bundle as a GitHub Release on this fork'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build NSE 3000 bundle (native arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev dwarves \
+            cpio zstd xz-utils squashfs-tools xorriso u-boot-tools \
+            device-tree-compiler kmod rsync curl jq git python3 openssl \
+            libxtables-dev cmake pkg-config libpcre2-dev libnl-genl-3-dev \
+            liblua5.3-dev patch
+
+      - name: Build kernel, OOT modules, DTB, and repack upstream ISO
+        id: build
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          OUT_DIR: ${{ github.workspace }}/out/nse3000
+          WORK_DIR: /tmp/nse3000-build
+        run: |
+          set -eo pipefail
+          sudo -E bash boards/ls1043a/scripts/build-nse3000-release.sh
+          sudo chown -R "$(id -u):$(id -g)" "$OUT_DIR"
+          img_name=$(sed -n 's/^vyos_image=//p' "$OUT_DIR/vyos.env" | head -n1)
+          echo "img_name=${img_name}" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nse3000-${{ steps.build.outputs.img_name }}
+          path: out/nse3000/
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: nse3000-${{ steps.build.outputs.img_name }}-run${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          cat > /tmp/nse3000-notes.md <<EOF
+          Cambium Networks NSE 3000 (NXP LS1043A) release bundle built on GitHub native arm64 (\`ubuntu-24.04-arm\`).
+
+          - Image stem: \`${{ steps.build.outputs.img_name }}\`
+          - Includes: \`186\` FMan ucode initramfs override, \`187\` RTL8211FS 1000BASE-X combo PHY, signed \`fdo.ko 2.1.0\` (with LS1046A \`0x0c\` guard) + signed OOT modules (\`jool\`, \`ipt_NETFLOW\`, \`nf_*rtsp\`, \`ipoe\`, \`vlan_mon\`), \`fsl-ls1043a-nse3000.dtb\`, 3 LS1043A \`vyos-1x\` patches, \`show_offload.py\`, Option B shared \`vyos-data\` partition (\`nse3000-data-bind\`), \`vyos-boot-confirm-ls1043a\`, and \`nse3000-ledd\`.
+          - Proprietary firmware notice: **NO NXP \`fsl_fman_ucode_210_10_1.bin\` is included.** To enable FDO \`2.1.0\` at boot, run \`./prepend-fman-ucode.sh /path/to/fsl_fman_ucode_210_10_1.bin initrd.img uInitrd\` locally before flashing \`uInitrd\`.
+          EOF
+          gh release create "$TAG" out/nse3000/* \
+            --title "NSE 3000 (${{ steps.build.outputs.img_name }})" \
+            --notes-file /tmp/nse3000-notes.md

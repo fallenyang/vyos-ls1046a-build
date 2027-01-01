@@ -15,7 +15,7 @@ set -e
 echo "I: Enabling custom LS1046A services..."
 
 # multi-user.target services
-for svc in vyos-postinstall fman-fq-qdisc sfp-tx-enable-sdk \
+for svc in vyos-postinstall sfp-tx-enable-sdk \
            ask-conntrack-fix cmm; do
   if [ -f "/etc/systemd/system/${svc}.service" ]; then
     mkdir -p /etc/systemd/system/multi-user.target.wants
@@ -51,6 +51,21 @@ for svc in ask-modules-load persistence-bindmount; do
     echo "  enabled: ${svc}.service → sysinit.target"
   fi
 done
+
+# Cambium NSE 3000 (boards/ls1043a) shared-data binder. Ordered
+# Before=local-fs.target / vyos-router.service by the unit itself, so it must be
+# pulled in from local-fs.target.wants/ (NOT sysinit/multi-user). Both units are
+# DT-gated, so on LS1046A hardware these symlinks exist but never activate.
+if [ -f /etc/systemd/system/nse3000-data-bind.service ]; then
+  mkdir -p /etc/systemd/system/local-fs.target.wants
+  ln -sf ../nse3000-data-bind.service /etc/systemd/system/local-fs.target.wants/nse3000-data-bind.service
+  echo "  enabled: nse3000-data-bind.service → local-fs.target"
+fi
+if [ -f /etc/systemd/system/nse3000-ledd.service ]; then
+  mkdir -p /etc/systemd/system/multi-user.target.wants
+  ln -sf ../nse3000-ledd.service /etc/systemd/system/multi-user.target.wants/nse3000-ledd.service
+  echo "  enabled: nse3000-ledd.service → multi-user.target"
+fi
 
 # --- Force-enable serial getty on ttyS0 ---------------------------------
 # systemd-getty-generator SHOULD auto-instantiate serial-getty@ttyS0.service

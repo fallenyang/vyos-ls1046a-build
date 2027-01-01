@@ -90,7 +90,7 @@ Disassembling BL33 from the FIP image (`uboot_r35.bin`, BL31 @ `0x88` size `0xb6
 
 Testing two `CIENA-XGI XCVR-B00CRJ` 1000BASE-T RJ45 SFPs in **WAN1** (`eth2`, `fc000:06`, `RTL8211FS` `0x001cc916`) reproduced two independent issues on unpatched VyOS `6.18.68-1-vyos`:
 
-1. **`RTL8211FS` 1000BASE-X combo-PHY driver bug** — fixed by [`kernel/common/patches/fixes/185-realtek-rtl8211fs-1000basex-combo.patch`](../kernel/common/patches/fixes/185-realtek-rtl8211fs-1000basex-combo.patch) (staged in `bin/ci-setup-kernel.sh`):
+1. **`RTL8211FS` 1000BASE-X combo-PHY driver bug** — fixed by [`kernel/common/patches/fixes/187-realtek-rtl8211fs-1000basex-combo.patch`](../kernel/common/patches/fixes/187-realtek-rtl8211fs-1000basex-combo.patch) (staged in `bin/ci-setup-kernel.sh`):
    - Live MDIO dump comparing `eth2` (SFP active, Fiber) vs. `eth3` (no SFP, UTP idle):
      ```text
      === eth2 PHY 6 (SFP / Fiber mode) ===
@@ -110,7 +110,7 @@ Testing two `CIENA-XGI XCVR-B00CRJ` 1000BASE-T RJ45 SFPs in **WAN1** (`eth2`, `f
    - Standard regs `0x00..0x0f` (mirrored on pages `0x0a40` and `0x0dc0:0x00..0x0f`) follow the currently active media (`MII_ESTATUS = 0x8000` in Fiber vs. `0x2000` in UTP idle), while `page 0x0dc0` regs `0x10..0x13` are always the Fiber registers (`0x12:0x13 = 0x001c:0xc916`).
    - **Bug 1a:** `rtlgen_read_status()` called copper `genphy_read_status()` and read UTP-only `PHYSR` (`page 0xa43, reg 0x12 = 0x5000`), misreporting `10Mbps/Half` and misprogramming the FMan MAC while RGMII ran at 1000M/Full, causing `Err FD status = 0x00040000`.
    - **Bug 1b:** Copper `genphy_config_aneg()` clobbered Fiber `MII_ADVERTISE` (`0x04`) from `0x0020` (`ADVERTISE_1000XFULL`) to `0x0140`, dropping the SFP link on `ethtool`/aneg changes.
-   - **Fix:** `185-realtek-rtl8211fs-1000basex-combo.patch` detects active `1000BASE-X` via `MII_ESTATUS`, detects combo `RTL8211FS` via `0xdc0:0x12/0x13` (advertising both `1000baseT/Full` and `1000baseX/Full` regardless of boot media), and routes `config_aneg`/`read_status` to Clause 37 helpers (`genphy_c37_config_aneg`, `genphy_c37_read_status`) in Fiber mode.
+   - **Fix:** `187-realtek-rtl8211fs-1000basex-combo.patch` detects active `1000BASE-X` via `MII_ESTATUS`, detects combo `RTL8211FS` via `0xdc0:0x12/0x13` (advertising both `1000baseT/Full` and `1000baseX/Full` regardless of boot media), and routes `config_aneg`/`read_status` to Clause 37 helpers (`genphy_c37_config_aneg`, `genphy_c37_read_status`) in Fiber mode.
 
 2. **Stock U-Boot `fdt_fixup_phy_connection()` clearing `RTL8211F_RX_DELAY`** — fixed in [`boards/ls1043a/dtb/fsl-ls1043a-nse3000.dts`](../boards/ls1043a/dtb/fsl-ls1043a-nse3000.dts):
    - Even though both stock `fsl-ls1043a-rdb-sdk.dtb` and `fsl-ls1043a-nse3000.dts` specify `phy-connection-type = "rgmii-id"`, stock U-Boot 2018.09.3 `drivers/net/fm/init.c:255` (`fdt_fixup_phy_connection()`) overwrites `phy-connection-type` on `ethernet@e4000` and `ethernet@e6000` to `"rgmii-txid"` in RAM at `booti` time.
@@ -287,7 +287,7 @@ All tests ran in-memory (`commit` only, never `save`) over `eth3` (WAN2 `CIENA-X
 ## 8. Open Items / Next Steps
 
 - [x] **6-port physical cable sweep:** All 6/6 RJ45 ports (`WAN1` `e4000`, `WAN2` `e6000`, `LAN0` `e0000`, `LAN1` `e2000`, `LAN2` `e8000`, `LAN3` `ea000`) physically verified at `1000Mb/s Full`, `0%` packet loss (`0.173–0.208 ms` avg RTT).
-- [x] **WAN1 & WAN2 RJ45 SFP fix & verification:** Fixed `RTL8211FS` 1000BASE-X combo-PHY bug (`185-realtek-rtl8211fs-1000basex-combo.patch`) and stock U-Boot `rgmii-txid` rewrite (`phy-mode = "rgmii-id"` in `fsl-ls1043a-nse3000.dts`); cold-boot verified on both `WAN1` (`i2c-3`, `eth2`, `733.7/816.7 Mbps`) and `WAN2` (`i2c-1`, `eth3`, `858.2/920.1 Mbps`) at `1000Mb/s Full`, `Port: FIBRE`, `0` `Err FD status`.
+- [x] **WAN1 & WAN2 RJ45 SFP fix & verification:** Fixed `RTL8211FS` 1000BASE-X combo-PHY bug (`187-realtek-rtl8211fs-1000basex-combo.patch`) and stock U-Boot `rgmii-txid` rewrite (`phy-mode = "rgmii-id"` in `fsl-ls1043a-nse3000.dts`); cold-boot verified on both `WAN1` (`i2c-3`, `eth2`, `733.7/816.7 Mbps`) and `WAN2` (`i2c-1`, `eth3`, `858.2/920.1 Mbps`) at `1000Mb/s Full`, `Port: FIBRE`, `0` `Err FD status`.
 - [x] **Hardware acceleration & log audit:** Verified CAAM Era 8 (`127` algos, `rng-caam`), ARMv8 CE (`439–454 MB/s` GCM / `897 MB/s` CBC), DPAA1 FMan/QMan/BMan, `qDMA`/`eDMA`, eMMC HS200, CPUfreq, thermals, and `0` failed systemd units.
 - [x] **Pure-VyOS Dual A/B eMMC conversion:** Converted `mmcblk0p1` → `vyos-slot-a` (`2.0 GiB` backup/rollback), `mmcblk0p2` → `persistence` (`2.0 GiB` active), and `mmcblk0p3` → `vyos-data` (`3.22 GiB` at `/mnt/data`, `3.1G` free) with unified `boards/ls1043a/boot/boot.cmd` using `persistence-label=`; raw `0..64 MiB` bootloader/FMan/factory TLV untouched. Cold-boot verified on **both Slot A and Slot B** (`0` failed systemd units, **`0` kernel errors**, `eth3` SFP `1000Mb/s Full` `Port: FIBRE` on Slot A, `/mnt/data` mounted on both).
 - [x] **Disable unused `fman0_oh_0x6` (`port@86000`)** in `fsl-ls1043a-nse3000.dts` — `dmesg -l err,crit,alert,emerg` is now completely empty.

@@ -1,47 +1,89 @@
 From: Cambium NSE 3000 port <noreply@localhost>
 Subject: [PATCH] fdo: add LS1043A (Cambium NSE 3000) 6-port FMan hwport mapping
 
-On NXP LS1043A (Cambium NSE 3000), FMan 1G mEMAC probe order maps directly
-to sequential hardware RX port IDs:
-  eth0=0x08 (LAN0), eth1=0x09 (LAN1), eth2=0x0a (WAN1),
-  eth3=0x0b (WAN2), eth4=0x0c (LAN2), eth5=0x0d (LAN3)
+On NXP LS1043A (Cambium NSE 3000) the FMan mEMAC device-tree nodes fix the
+RX hardware port ids (silicon mapping, independent of both the kernel probe
+order and the front-panel rename):
+  ethernet@e0000 -> 0x08 (LAN0),  ethernet@e2000 -> 0x09 (LAN1),
+  ethernet@e4000 -> 0x0a (WAN1),  ethernet@e6000 -> 0x0b (WAN2),
+  ethernet@e8000 -> 0x0c (LAN2),  ethernet@ea000 -> 0x0d (LAN3)
+
+set_fdo_offload() resolves the netdev's of_node
+(/sys/class/net/<if>/device/of_node) against that DT map, so the FDO hwport
+ids are correct whether the interfaces are in kernel probe order or renamed
+to the NSE 3000 front-panel order
+(vyos-1x-ls1043a-nse3000-port-order.patch). Only when the of_node is
+missing/unmatched does it fall back to probe-order eth0..eth5 -> 0x08..0x0d.
+interfaces_ethernet.py allows eth0..eth5 on LS1043A.
 
 Detect fsl,ls1043a via /proc/device-tree/compatible and leave the existing
 LS1046A 5-port map (0x0c/0x0d/0x09/0x10/0x11) unchanged.
 ---
- python/vyos/ifconfig/ethernet.py      | 10 +++++++++-
- src/conf_mode/interfaces_ethernet.py  | 11 +++++++++--
- 2 files changed, 18 insertions(+), 3 deletions(-)
-
+ python/vyos/ifconfig/ethernet.py     | 45 +++++++++++++++++++++++++++++++-----
+ src/conf_mode/interfaces_ethernet.py | 11 +++++++--
+ 2 files changed, 48 insertions(+), 8 deletions(-)
 diff --git a/python/vyos/ifconfig/ethernet.py b/python/vyos/ifconfig/ethernet.py
-index 1111111..2222222 100644
+index 3c0f6a5..58a89eb 100644
 --- a/python/vyos/ifconfig/ethernet.py
 +++ b/python/vyos/ifconfig/ethernet.py
-@@ -387,10 +387,18 @@ class EthernetIf(Interface):
+@@ -381,12 +381,45 @@ class EthernetIf(Interface):
+         engaged port; the global fdo.* module parameters are their kill
          switches.
          """
-         # Physical ingress FMan hwport IDs (DT-authoritative, all five ports).
+-        # Physical ingress FMan hwport IDs (DT-authoritative, all five ports).
 -        port_map = {
+-            'eth0': '0x0c', 'eth1': '0x0d', 'eth2': '0x09',
+-            'eth3': '0x10', 'eth4': '0x11',
+-        }
+-        port = port_map.get(self.ifname)
++        # Physical ingress FMan hwport IDs (DT-authoritative).
 +        _is_ls1043a = False
 +        try:
 +            with open('/proc/device-tree/compatible', 'rb') as _f:
 +                _is_ls1043a = b'fsl,ls1043a' in _f.read()
 +        except OSError:
 +            pass
-+        port_map = {
-+            'eth0': '0x08', 'eth1': '0x09', 'eth2': '0x0a',
-+            'eth3': '0x0b', 'eth4': '0x0c', 'eth5': '0x0d',
-+        } if _is_ls1043a else {
-             'eth0': '0x0c', 'eth1': '0x0d', 'eth2': '0x09',
-             'eth3': '0x10', 'eth4': '0x11',
-         }
-         port = port_map.get(self.ifname)
++        if _is_ls1043a:
++            # LS1043A: the silicon fixes each mEMAC's DT node to its RX hwport
++            # id, so resolve it through the netdev's of_node. This is right for
++            # both the kernel probe order (eth0..eth5) and the NSE 3000
++            # front-panel rename (vyos-1x-ls1043a-nse3000-port-order.patch).
++            _dt_port_map = {
++                'ethernet@e0000': '0x08',  # LAN0
++                'ethernet@e2000': '0x09',  # LAN1
++                'ethernet@e4000': '0x0a',  # WAN1
++                'ethernet@e6000': '0x0b',  # WAN2
++                'ethernet@e8000': '0x0c',  # LAN2
++                'ethernet@ea000': '0x0d',  # LAN3
++            }
++            _of_node = ''
++            try:
++                _of_node = os.path.basename(os.path.realpath(
++                    f'/sys/class/net/{self.ifname}/device/of_node'))
++            except OSError:
++                pass
++            port = _dt_port_map.get(_of_node)
++            if port is None:
++                # Fallback to probe order when the of_node link is absent.
++                port = {
++                    'eth0': '0x08', 'eth1': '0x09', 'eth2': '0x0a',
++                    'eth3': '0x0b', 'eth4': '0x0c', 'eth5': '0x0d',
++                }.get(self.ifname)
++        else:
++            port_map = {
++                'eth0': '0x0c', 'eth1': '0x0d', 'eth2': '0x09',
++                'eth3': '0x10', 'eth4': '0x11',
++            }
++            port = port_map.get(self.ifname)
          if port is None:
+             return
+ 
 diff --git a/src/conf_mode/interfaces_ethernet.py b/src/conf_mode/interfaces_ethernet.py
-index 3333333..4444444 100644
+index d855ec4..40130d5 100644
 --- a/src/conf_mode/interfaces_ethernet.py
 +++ b/src/conf_mode/interfaces_ethernet.py
-@@ -462,9 +462,16 @@ def verify_offload(ethernet: dict, ethtool: Ethtool):
+@@ -492,9 +492,16 @@ def verify_offload(ethernet: dict, ethtool: Ethtool):
+             )
          # All five DPAA ports can offload (kernel admits eth0=0x0c too). eth0
          # is management by convention; offloading it is the operator's choice.
 -        if ifname not in ('eth0', 'eth1', 'eth2', 'eth3', 'eth4'):
@@ -58,6 +100,4 @@ index 3333333..4444444 100644
 +                f'Interface {ifname} does not support FDO offload (supported: {", ".join(_allowed_fdo)})'
              )
  
-     if dict_search('offload.rps', ethernet) != None:
---
-2.47.0
+         # Reject explicitly configured MTUs outside 1280..9000; an absent

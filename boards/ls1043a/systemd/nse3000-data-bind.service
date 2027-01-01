@@ -1,0 +1,27 @@
+[Unit]
+# nse3000-data-bind.service — Cambium NSE 3000 (NXP LS1043A) shared data partition.
+#
+# Binds the third eMMC partition (LABEL=vyos-data, /dev/mmcblk0p3) into the two
+# places an OS-only A/B image would otherwise keep per-slot:
+#   /mnt/data/config            -> /opt/vyatta/etc/config   (VyOS configuration)
+#   /mnt/data/container         -> /usr/lib/live/mount/persistence/container
+#                                                         (Podman storage)
+#
+# Runs Before=local-fs.target / vyos-router.service so the shared config is in
+# place before the boot commit reads it. Every step is idempotent and a missing
+# vyos-data partition is a graceful no-op (falls back to per-slot data).
+Description=Mount NSE 3000 shared data partition (config + containers)
+DefaultDependencies=no
+ConditionPathExists=/proc/device-tree/compatible
+ConditionKernelCommandLine=!nopersistence
+After=systemd-remount-fs.service local-fs-pre.target persistence-bindmount.service mnt-data.mount
+Before=local-fs.target vyos-router.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/nse3000-data-bind
+StandardOutput=journal
+
+[Install]
+WantedBy=local-fs.target

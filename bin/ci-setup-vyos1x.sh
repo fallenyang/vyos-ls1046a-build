@@ -53,17 +53,39 @@ fi
 # patch-mmcblk-default were Python patchers; both have been folded back into
 # proper git-format unified diffs (vyos-1x-010-*.patch handles vpp; the mmcblk
 # default is now part of vyos-1x-007-prefer-emmc-default.patch).
-# These need package versions only the trixie channel builds (strongSwan
-# 6.1.0 without IKEv1, OpenSSH 10.x and strongSwan ML-KEM); -rolling ships
-# upstream's packages and leaves them out.
-TRIXIE_ONLY_PATCHES='vyos-1x-065-strongswan-610-ikev1-warning.patch vyos-1x-066-ssh-pq-kex.patch vyos-1x-067-ipsec-hybrid-mlkem.patch'
 for p in data/vyos-1x-*.patch; do
-  if [ "${RELEASE_CHANNEL:-trixie}" != trixie ] && [[ " $TRIXIE_ONLY_PATCHES " == *" ${p##*/} "* ]]; then
-    echo "### ${RELEASE_CHANNEL}: skipping ${p##*/}"
-    continue
-  fi
   cp "$p" "$PATCH_STAGING/"
 done
+
+# Board-scoped vyos-1x patches (T-FR-P1 board layering): boards/<BOARD>/patches
+# are staged as vyos-1x-900-<rest-of-name> so pre_build_hook's
+# `for p in ../ls1046a-patches/vyos-1x-*.patch` loop applies them AFTER every
+# data/vyos-1x-0NN-*.patch regardless of the runner's locale collation
+# (900 sorts above 099 in any locale).
+if [ -n "${BOARD_ID:-}" ] && [ -f "boards/${BOARD_ID}/board.env" ]; then
+  # Subshell-source the board manifest so its other assignments (BOARD_ARCH,
+  # REQUIRED_KMODS, ...) never leak into this script's environment.
+  VYOS1X_BOARD_PATCHES="$(
+    set +u
+    # shellcheck disable=SC1090
+    . "boards/${BOARD_ID}/board.env" >/dev/null
+    printf '%s' "${VYOS1X_BOARD_PATCHES:-}"
+  )"
+else
+  # No BOARD_ID (default local/assemble builds) keeps the fork's runtime-DT-gated
+  # LS1043A series in the staged set so it is applied AND validated; an explicit
+  # BOARD_ID=ls1046a stays a pure LS1046A build (boards/ls1046a/board.env sets no
+  # VYOS1X_BOARD_PATCHES).
+  VYOS1X_BOARD_PATCHES='boards/ls1043a/patches/vyos-1x-*.patch'
+fi
+shopt -s nullglob
+# shellcheck disable=SC2086 # intentional glob expansion of the board pattern
+for p in $VYOS1X_BOARD_PATCHES; do
+  base="${p##*/}"
+  cp "$p" "$PATCH_STAGING/vyos-1x-900-${base#vyos-1x-}"
+done
+shopt -u nullglob
+
 cp data/reftree.cache "$PATCH_STAGING/"
 
 # Plain new-file source tree (patch-series-cleanup, 2026-09-11): files that
@@ -92,7 +114,7 @@ cp -a data/vyos-1x-files "$PATCH_STAGING/"
 # install in lb chroot. Verified failure mode in run 25706953044 (2026-05-12).
 # Literal '''...''' passes the body through verbatim, so bash receives \"
 # unmolested and converts it to " correctly.
-# Reference for host replay and patch-rot checks, not a build pin or a board
+# Reference for host replays, not a build pin or a board
 # qualification. Rolling builds the upstream rolling HEAD resolved below.
 VYOS1X_COMMIT=94ab1a2c97f72e1d68067bf0b78e924ebb627ba0
 # shellcheck disable=SC2034 # parsed by bin/ci-verify-iso-manifest.py
@@ -101,6 +123,7 @@ VYOS1X_COMMIT=$(git ls-remote https://github.com/vyos/vyos-1x.git refs/heads/rol
 [[ "$VYOS1X_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve vyos-1x rolling HEAD"; exit 1; }
 echo "### ${RELEASE_CHANNEL:-trixie}: vyos-1x rolling HEAD $VYOS1X_COMMIT"
 echo "VYOS1X_COMMIT=$VYOS1X_COMMIT" >> "${GITHUB_ENV:-/dev/null}"
+echo "vyos_1x_commit=$VYOS1X_COMMIT" >> "${GITHUB_OUTPUT:-/dev/null}"
 cat > "$VYOS1X_BUILD/package.toml" <<'EOF'
 [[packages]]
 name = "vyos-1x"

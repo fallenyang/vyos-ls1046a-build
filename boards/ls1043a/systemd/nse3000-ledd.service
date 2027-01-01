@@ -2,9 +2,17 @@
 Description=Cambium NSE 3000 Cloud LED daemon (traffic activity + error strobe)
 After=multi-user.target systemd-modules-load.service
 Wants=network-online.target
+# Board gate: /dev/i2c-0 + the PCA9555 @0x20 (Cloud LED) exist only on the
+# NSE 3000. Together with the ExecCondition in [Service] (systemd only honours
+# ExecCondition there, never in [Unit]) this keeps the unit completely dormant
+# on the LS1046A build of the same squashfs.
+ConditionPathExists=/proc/device-tree/compatible
 
 [Service]
 Type=simple
+# Exists only on Cambium hardware; systemd skips the unit (result
+# "exec-condition") on any other DT, so the daemon never opens /dev/i2c-0.
+ExecCondition=/bin/sh -c "tr '\\0' '\\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'cambium,nse3000'"
 ExecStart=/usr/local/bin/nse3000-ledd
 Restart=on-failure
 RestartSec=5

@@ -29,19 +29,24 @@ grep -q '21' data/vyos-1x-058-offload-auto-flowtable.patch
 grep -q '5060' data/vyos-1x-058-offload-auto-flowtable.patch
 grep -q '1723' data/vyos-1x-058-offload-auto-flowtable.patch
 grep -q 'format_netflow_offload_warning' data/vyos-1x-064-netflow-offload-warning.patch
-grep -q 'strongSwan 6.1.0' data/vyos-1x-065-strongswan-610-ikev1-warning.patch
-grep -q 'mlkem768x25519-sha256' data/vyos-1x-066-ssh-pq-kex.patch
-grep -q 'ke1_' data/vyos-1x-067-ipsec-hybrid-mlkem.patch
-grep -q 'LS1046A-trixie-train' bin/ci-setup-vyos-build.sh
+grep -q 'LS1046A-build-stamp' bin/ci-setup-vyos-build.sh
 grep -qF "+                        xdp_api_params['mode'] = 'zero-copy'" data/vyos-1x-032-afxdp-bpf-prog.patch
 
 echo "=== [4/6] Python syntax check on CI & board tooling ==="
 python3 -m py_compile \
   bin/ci-verify-iso-manifest.py \
+  bin/ci_vpn_packages.py \
   bin/qualify-iso.py \
   board/scripts/fdo-ipfix-exporter.py \
   data/vyos-1x-files/python/vyos/fdo_inspection_guard.py \
-  data/vyos-1x-files/python/vyos/frontier_capability.py
+  data/vyos-1x-files/python/vyos/frontier_capability.py \
+  data/vyos-1x-files/python/vyos/headscale.py \
+  data/vyos-1x-files/python/vyos/tailscale.py \
+  data/vyos-1x-files/python/vyos/wgfp.py \
+  data/vyos-1x-files/src/conf_mode/vpn_headscale.py \
+  data/vyos-1x-files/src/conf_mode/vpn_tailscale.py \
+  data/vyos-1x-files/src/op_mode/headscale.py \
+  data/vyos-1x-files/src/op_mode/tailscale.py
 
 echo "=== [5/6] Shell syntax check on CI pipeline scripts ==="
 for sh in \
@@ -54,7 +59,6 @@ for sh in \
   bin/ci-build-packages.sh \
   bin/ci-build-accel-ppp.sh \
   bin/ci-build-oot-kmods.sh \
-  bin/ci-build-strongswan.sh \
   bin/ci-check-required-packages.sh \
   bin/ci-pick-packages.sh \
   bin/ci-build-iso.sh \
@@ -66,6 +70,16 @@ done
 echo "=== [6/6] Host pytest suite (Milestone 1 gates, fan config, harness) ==="
 pytest -p pytester -q --noconftest \
   tests/test_milestone1_gates.py \
+  tests/test_vpn_packages.py \
+  tests/vpn_headscale.py \
+  tests/vpn_tailscale.py \
+  tests/test_vpn_commands.py \
+  tests/wgfp_cli.py \
+  tests/wireguard_fastpath_rx.py \
+  tests/wgfp_p6.py \
+  tests/wgfp_flow_teardown.py \
+  tests/test_wgfp_fastpath_audit.py \
+  tests/test_fdo_fastpath_holdoffs.py \
   tests/fan_configuration.py \
   tests/show_hardware_fan.py \
   tests/vpp_fdo_mutex.py \

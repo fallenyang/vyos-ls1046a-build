@@ -927,6 +927,17 @@ else
     echo "ERROR: $NF_FLOW_XFRM_INGRESS_PATCH missing"; exit 1
 fi
 
+# A5: 802.3ad logged "speed changed to 0" at KERN_ERR on every ordinary
+# carrier loss of a slave whose driver reports an unknown speed (phylink).
+# Keep the error for an up slave; log the carrier-loss path at debug.
+BOND_3AD_SPEED_ZERO_PATCH="$COMMON_FIXES_DIR/185-bonding-3ad-speed-zero-link-down.patch"
+if [ -f "$BOND_3AD_SPEED_ZERO_PATCH" ]; then
+    echo "### Staging $(basename "$BOND_3AD_SPEED_ZERO_PATCH") (802.3ad speed-zero log on carrier loss)"
+    cp "$BOND_3AD_SPEED_ZERO_PATCH" "$KERNEL_PATCHES/"
+else
+    echo "ERROR: $BOND_3AD_SPEED_ZERO_PATCH missing"; exit 1
+fi
+
 # Issue #53: LS1046A Lynx 10G SerDes SGMII CDR-lock recovery watchdog.
 # Wires kernel/common/files/drivers/phy/freescale/phy-fsl-lynx-10g-cdr.c into
 # drivers/phy/freescale/{Kconfig,Makefile}.
@@ -941,7 +952,7 @@ fi
 # RTL8211FS combo PHY (UTP/Fiber auto-detect, e.g. Cambium NSE 3000 WAN1/WAN2):
 # in 1000BASE-X mode, standard regs mirror Fiber while page 0xa43:0x12 remains
 # UTP-only; route aneg/status through Clause 37 helpers instead of copper paths.
-RTL8211FS_COMBO_PATCH="$COMMON_FIXES_DIR/185-realtek-rtl8211fs-1000basex-combo.patch"
+RTL8211FS_COMBO_PATCH="$COMMON_FIXES_DIR/187-realtek-rtl8211fs-1000basex-combo.patch"
 if [ -f "$RTL8211FS_COMBO_PATCH" ]; then
     echo "### Staging $(basename "$RTL8211FS_COMBO_PATCH") (RTL8211FS 1000BASE-X combo PHY support)"
     cp "$RTL8211FS_COMBO_PATCH" "$KERNEL_PATCHES/"
@@ -1174,6 +1185,7 @@ if [ "${KUNIT:-false}" = "true" ]; then
     scripts/config --set-val CONFIG_KUNIT y
     scripts/config --set-val CONFIG_KUNIT_DEBUGFS y
     scripts/config --set-val CONFIG_FSL_FMAN_PCD_KUNIT_TEST y
+    scripts/config --set-val CONFIG_CRYPTO_LIB_MLKEM_KUNIT_TEST y
     scripts/config --enable CONFIG_PROVE_RCU
     scripts/config --enable CONFIG_PROVE_LOCKING
     # CR-004 gate: catches list add/del corruption (poisoned prev/next,
@@ -1365,7 +1377,7 @@ git clean -fdxq || true
 # touches one of them fails even though the file is right there.
 if [ -d "${PATCH_DIR}/../files" ]; then
     cp -a "${PATCH_DIR}/../files/." .
-    (cd "${PATCH_DIR}/../files" && find . -type f -print0 | sed -z 's#^\./##') \
+    (cd "${PATCH_DIR}/../files" && find . -type f -print0 | sed -z 's#^\\./##') \
         | xargs -0 -r git -c user.email=ci@local -c user.name=ci add -A --
     git -c user.email=ci@local -c user.name=ci commit -q -m "kernel pristine + LS1046A new-file source tree" --allow-empty
 fi
@@ -1400,14 +1412,14 @@ for patch in $(find "${PATCH_DIR}" -maxdepth 1 -type f -name '*.patch' | sort); 
         # index; clear them so the commit below records only the fallback's
         # on-disk result.
         git reset -q || true
-        # patch(1) exit codes are unreliable: hunks applied with fuzz or
-        # offsets can return 0, and hunks silently skipped in batch mode
-        # can also return 0. The trustworthy failure signal is a .rej file
-        # left behind (--no-backup-if-mismatch writes one per mismatch).
+        # Success needs both signals. Exit 1 without a .rej file is a hunk
+        # whose target is gone upstream; a new .rej file is a failed hunk.
+        # -f, not -t: -t un-applies a patch that looks already applied.
         _rej_before=$(find . -name '*.rej' 2>/dev/null | wc -l)
-        patch -p1 -s -t --no-backup-if-mismatch < "$patch" >/dev/null 2>&1 || true
+        _patch_rc=0
+        patch -p1 -s -f --no-backup-if-mismatch < "$patch" >/dev/null 2>&1 || _patch_rc=$?
         _rej_after=$(find . -name '*.rej' 2>/dev/null | wc -l)
-        if [ "$_rej_after" -gt "$_rej_before" ]; then
+        if [ "$_patch_rc" -ne 0 ] || [ "$_rej_after" -gt "$_rej_before" ]; then
             echo "::error::Kernel patch FAILED to apply (both git apply --3way and patch -p1): $pname" >&2
             PATCH_FAIL=$((PATCH_FAIL + 1))
             PATCH_FAIL_LIST="$PATCH_FAIL_LIST $pname"
@@ -3334,6 +3346,28 @@ if [ -f drivers/net/ethernet/freescale/fman/fman_pcd.c ]; then
     # F-352: arm-time per-port PLCR ehash-MISS policing with RSS continuation.
     python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_352.py" 2>&1
     python3 "${GITHUB_WORKSPACE}/tests/test_f352_punt_plcr.py" "$(pwd)" 2>&1
+    # F-353: passive dpaa per-cause drop counters (/sys/class/net/<if>/dpaa_counters).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_353.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f353_dpaa_counters.py" "$(pwd)" 2>&1
+    # F-354: W3-1 FMan-global DSCP->PCP owner map for INSERT_VLAN_HDR bit 30.
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_354.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f354_dscp_pcp_owner.py" "$(pwd)" 2>&1
+    # F-355: W3-5 routed multicast replication roots and member chains (FE-VM REPLICATE_PKT).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_355.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f355_mc_replicate.py" "$(pwd)" 2>&1
+    # F-356: W4-2 opt-in FE workspace recovery from the owned allocation
+    # (default off: F-291 cold-boot refusal).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_356.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/bin/test-fman-port-recover.py" "$(pwd)" 2>&1
+    # F-357: X2 NATPT 0x51/0x52 lab probe record (default off; fdo natpt_probe=1).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_357.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f357_natpt.py" "$(pwd)" 2>&1
+    # F-358: W3-3 INSERT_L3_HDR (0x44) 6in4/4in6 tunnel encap emitter (fdo.ko default-off).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_358.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f358_tunnel_insert.py" "$(pwd)" 2>&1
+    # F-359: count finished nftables commits (WireGuard receive offload polls it).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_359.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f359_nft_commits.py" "$(pwd)" 2>&1
     python3 "${GITHUB_WORKSPACE}/bin/test-f332-miss-rss.py" "$(pwd)" 2>&1
     python3 "${GITHUB_WORKSPACE}/bin/test-fman-disarm.py" "$(pwd)" --only fman_disarm,fman_prepared_disarm,fman_workspace_disarm,fman_arm_table,fman_kg_arm_order 2>&1
     python3 "${GITHUB_WORKSPACE}/bin/test-fe-stats-lock.py" "$(pwd)" 2>&1

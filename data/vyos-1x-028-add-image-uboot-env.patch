@@ -1,9 +1,9 @@
 diff --git a/src/op_mode/image_installer.py b/src/op_mode/image_installer.py
-index a6f5eae64..248e54bac 100755
+index b30d95a54..b9b904381 100755
 --- a/src/op_mode/image_installer.py
 +++ b/src/op_mode/image_installer.py
-@@ -1496,8 +1496,6 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
- 
+@@ -1479,8 +1479,6 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
+         remove_items.clear()
          # add information about version
          grub.version_add(image_name, root_dir)
 -        if set_as_default:
@@ -11,7 +11,7 @@ index a6f5eae64..248e54bac 100755
  
          if Path(f'{target_config_dir}/config.boot').exists():
              cmdline_options = get_cli_kernel_options(
-@@ -1506,6 +1504,22 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
+@@ -1489,6 +1487,22 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
                                                      root_dir=root_dir,
                                                      version=image_name)
  
@@ -31,6 +31,6 @@ index a6f5eae64..248e54bac 100755
 +                    print(f'  [ERROR] QSPI : {type(e).__name__}: {e}; '
 +                          'verify U-Boot configuration before reboot')
 +
-     except OSError as e:
-         # if no space error, remove image dir and cleanup
-         if e.errno == ENOSPC:
+     except KeyboardInterrupt:
+         cleanup(mounts=[str(iso_path)], remove_items=remove_items)
+         raise
