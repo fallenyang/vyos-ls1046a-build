@@ -341,7 +341,7 @@ assemble_from_source_root() {
     local upstream_tag="verify-base"
     [[ "$target_tag" == "verify-assembled" ]] || upstream_tag="${target_tag}-base"
 
-    for entry in bin board data kernel tests versions.lock; do
+    for entry in bin board boards data kernel tests versions.lock; do
         rm -rf "${stage_ws:?}/$entry"
         if [[ -e "$src_root/$entry" ]]; then
             ln -s "$src_root/$entry" "$stage_ws/$entry"

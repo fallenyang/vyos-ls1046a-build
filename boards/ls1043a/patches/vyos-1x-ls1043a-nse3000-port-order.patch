@@ -18,10 +18,13 @@ WAN1 and WAN2 are dual-mode RJ45/SFP combo ports (SFP mode untested).
 
 Apply AFTER data/vyos-1x-027-ls1046a-fman-port-order.patch.
 ---
+ python/vyos/ifconfig/ifname_store.py | 26 +++++++++++++++++++++-----
+ 1 file changed, 21 insertions(+), 5 deletions(-)
 diff --git a/python/vyos/ifconfig/ifname_store.py b/python/vyos/ifconfig/ifname_store.py
+index 6c73ee9..907d0c6 100644
 --- a/python/vyos/ifconfig/ifname_store.py
 +++ b/python/vyos/ifconfig/ifname_store.py
-@@ -175,20 +175,39 @@ _LS1046A_FMAN_PORTS = {
+@@ -179,23 +179,39 @@ _LS1046A_FMAN_PORTS = {
      'ethernet@f0000': 3,  # FMan MAC9,  left SFP+
      'ethernet@f2000': 4,  # FMan MAC10, right SFP+
  }
@@ -42,9 +45,8 @@ diff --git a/python/vyos/ifconfig/ifname_store.py b/python/vyos/ifconfig/ifname_
  def board_port_index(ifname: str, sys_class_net: str = '/sys/class/net',
                       compatible: Path = None) -> int:
 -    """Front-panel position of an LS1046A FMan port, from its DT node - a
--    fixed hardware property, unlike the probe order. _LABEL_UNKNOWN on any
 +    """Front-panel position of a Layerscape FMan port, from its DT node - a
-+    fixed hardware property, unlike the probe order. _LABEL_UNKNOWN on any
+     fixed hardware property, unlike the probe order. _LABEL_UNKNOWN on any
      other hardware.
      """
      try:
@@ -64,3 +66,6 @@ diff --git a/python/vyos/ifconfig/ifname_store.py b/python/vyos/ifconfig/ifname_
 -                                   _LABEL_UNKNOWN)
 +    return port_map.get(os.path.basename(os.path.realpath(node)),
 +                        _LABEL_UNKNOWN)
+ 
+ 
+ def permanent_mac(ifname: str, sys_class_net: str = '/sys/class/net') -> str:

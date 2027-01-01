@@ -56,6 +56,36 @@ fi
 for p in data/vyos-1x-*.patch; do
   cp "$p" "$PATCH_STAGING/"
 done
+
+# Board-scoped vyos-1x patches (T-FR-P1 board layering): boards/<BOARD>/patches
+# are staged as vyos-1x-900-<rest-of-name> so pre_build_hook's
+# `for p in ../ls1046a-patches/vyos-1x-*.patch` loop applies them AFTER every
+# data/vyos-1x-0NN-*.patch regardless of the runner's locale collation
+# (900 sorts above 099 in any locale).
+if [ -n "${BOARD_ID:-}" ] && [ -f "boards/${BOARD_ID}/board.env" ]; then
+  # Subshell-source the board manifest so its other assignments (BOARD_ARCH,
+  # REQUIRED_KMODS, ...) never leak into this script's environment.
+  VYOS1X_BOARD_PATCHES="$(
+    set +u
+    # shellcheck disable=SC1090
+    . "boards/${BOARD_ID}/board.env" >/dev/null
+    printf '%s' "${VYOS1X_BOARD_PATCHES:-}"
+  )"
+else
+  # No BOARD_ID (default local/assemble builds) keeps the fork's runtime-DT-gated
+  # LS1043A series in the staged set so it is applied AND validated; an explicit
+  # BOARD_ID=ls1046a stays a pure LS1046A build (boards/ls1046a/board.env sets no
+  # VYOS1X_BOARD_PATCHES).
+  VYOS1X_BOARD_PATCHES='boards/ls1043a/patches/vyos-1x-*.patch'
+fi
+shopt -s nullglob
+# shellcheck disable=SC2086 # intentional glob expansion of the board pattern
+for p in $VYOS1X_BOARD_PATCHES; do
+  base="${p##*/}"
+  cp "$p" "$PATCH_STAGING/vyos-1x-900-${base#vyos-1x-}"
+done
+shopt -u nullglob
+
 cp data/reftree.cache "$PATCH_STAGING/"
 
 # Plain new-file source tree (patch-series-cleanup, 2026-09-11): files that

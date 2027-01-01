@@ -553,18 +553,40 @@ else
     record_ok 'VPP owns no configured FDO port'
 fi
 
+# LS1043A FMan hwport id for a netdev. The device-tree node pins each mEMAC
+# to its silicon RX port id (ethernet@e0000..ea000 -> 0x08..0x0d), independent
+# of both the kernel probe order and the NSE 3000 front-panel rename; the
+# probe-order eth0..eth5 table is only a fallback for a missing/unmatched
+# of_node link. Must match vyos-1x set_fdo_offload().
+# $1 = interface name, $2 = sysfs net class root (default /sys/class/net).
+ls1043a_hwport() {
+    local dev="$1" root="${2:-/sys/class/net}" of_node=''
+    of_node=$(basename "$(readlink -f "$root/$dev/device/of_node" 2>/dev/null || true)")
+    case "$of_node" in
+        ethernet@e0000) printf '0x08' ;;
+        ethernet@e2000) printf '0x09' ;;
+        ethernet@e4000) printf '0x0a' ;;
+        ethernet@e6000) printf '0x0b' ;;
+        ethernet@e8000) printf '0x0c' ;;
+        ethernet@ea000) printf '0x0d' ;;
+        *)
+            case "$dev" in
+                eth0) printf '0x08' ;;
+                eth1) printf '0x09' ;;
+                eth2) printf '0x0a' ;;
+                eth3) printf '0x0b' ;;
+                eth4) printf '0x0c' ;;
+                eth5) printf '0x0d' ;;
+                *)    printf '' ;;
+            esac
+            ;;
+    esac
+}
+
 for dev in "${FDO_PORTS[@]}"; do
     # Physical ingress FMan hwport IDs; must match vyos-1x set_fdo_offload().
     if [ "$BOARD_ID" = ls1043a ]; then
-        case "$dev" in
-            eth0) port_hex=0x08 ;;
-            eth1) port_hex=0x09 ;;
-            eth2) port_hex=0x0a ;;
-            eth3) port_hex=0x0b ;;
-            eth4) port_hex=0x0c ;;
-            eth5) port_hex=0x0d ;;
-            *)    port_hex='' ;;
-        esac
+        port_hex=$(ls1043a_hwport "$dev")
     else
         case "$dev" in
             eth0) port_hex=0x0c ;;
