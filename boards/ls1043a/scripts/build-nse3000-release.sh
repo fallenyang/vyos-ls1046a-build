@@ -407,9 +407,13 @@ for s in fdo-check caam-check pcd-snapshot vyos-offload-fdo vyos-boot-confirm; d
     install -m 0755 "$REPO_ROOT/board/scripts/$s" "$ROOTFS/usr/local/bin/$s"
 done
 install -m 0644 "$REPO_ROOT/board/scripts/99-dpaa1-offloads.rules" "$ROOTFS/etc/udev/rules.d/99-dpaa1-offloads.rules"
-for s in nse3000-data-bind vyos-boot-confirm-ls1043a nse3000-ledd; do
+for s in nse3000-data-bind vyos-boot-confirm-ls1043a; do
     install -m 0755 "$REPO_ROOT/boards/ls1043a/scripts/$s" "$ROOTFS/usr/local/bin/$s"
 done
+${CC:-gcc} -Os -Wall -Wextra -Werror -static -s \
+    -o "$ROOTFS/usr/local/bin/nse3000-ledd" \
+    "$REPO_ROOT/boards/ls1043a/scripts/nse3000-ledd.c"
+chmod 0755 "$ROOTFS/usr/local/bin/nse3000-ledd"
 for u in nse3000-data-bind.service nse3000-ledd.service; do
     install -m 0644 "$REPO_ROOT/boards/ls1043a/systemd/$u" "$ROOTFS/etc/systemd/system/$u"
 done

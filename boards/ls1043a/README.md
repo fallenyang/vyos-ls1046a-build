@@ -16,7 +16,7 @@ See [`docs/CAMBIUM-NSE3000.md`](../../docs/CAMBIUM-NSE3000.md) for the complete 
 | `boot/boot.cmd` | Unified Dual A/B U-Boot script selecting `mmc 0:1` (`vyos-slot-a`) or `mmc 0:2` (`persistence`) via `mmc_active_root` and `persistence-label=` (with `fdo.ko` enabled) |
 | `boot/fw_env.config` | `fw_printenv`/`fw_setenv` config targeting raw eMMC `/dev/mmcblk0 0x500000 0x2000` |
 | `scripts/vyos-boot-confirm-ls1043a` | Clears U-Boot A/B `upgrade_available=0` / `bootcount=0` after healthy boot |
-| `scripts/nse3000-ledd` | Front-panel Cloud LED daemon (`i2c-0` PCA9555 `0x20` reg `2` bit `0x40`, active-low): traffic activity flicker + 5 Hz error strobe |
+| `scripts/nse3000-ledd.c` | Front-panel LED C daemon (`i2c-0` PCA9555 `0x20` strict RMW: `OUT0` `0x40` Cloud LED + `OUT1` `0x02` System LED): WAN `eth2` status, raw D-Bus systemd health, 5 Hz error strobe |
 | `systemd/nse3000-ledd.service` | Systemd unit for `nse3000-ledd` |
 | `patches/vyos-1x-ls1043a-nse3000-port-order.patch` | Extends `ifname_store.py` for NSE 3000 front-panel port order |
 | `patches/vyos-1x-ls1043a-fdo-port-map.patch` | Maps NSE 3000 `eth0`–`eth5` to FMan RX port IDs `0x08`–`0x0d` in VyOS FDO integration |
@@ -59,5 +59,5 @@ rm -rf "$STAGE"
 - **SoC / FMan:** Live boot logs (`fman_pcd: ready (84 KiB MURAM reserved)`) confirm the NSE 3000 carries **FMan v3H @ 500 MHz** (`384 KiB` MURAM, `64 KiB` IRAM, `128` BMI tasks, `84` open DMAs) — the same FMan IP core as LS1046A (700 MHz). Stock eMMC stores microcode `106.4.18`; with user-supplied `210.10.1` injected via early initramfs CPIO, **`fdo.ko 2.1.0`** runs across all 6 ports (`eth0`–`eth5` → `0x08`–`0x0d`).
 - **Port `0x0c` exclusion guard:** On LS1046A, FMan port `0x0c` is mgmt `eth0`; on NSE 3000 it is `eth4` (`LAN2`). `fdo_hw.c` guards the `0x0c` NAT/VLAN exclusion with `of_machine_is_compatible("fsl,ls1046a")`.
 - **PHYs & SFP cages:** Realtek `RTL8211F` / `RTL8211FS` (`0x001cc916`, `phy-mode = "rgmii-id"` in the DTB to override stock U-Boot rewriting `phy-connection-type` to `rgmii-txid`) + Realtek `0x001cc942` (QSGMII) — `CONFIG_REALTEK_PHY=y` is already built into VyOS Frontier `6.18.68-1-vyos`. Both WAN1 and WAN2 `1000BASE-X` SFP cages require [`kernel/common/patches/fixes/187-realtek-rtl8211fs-1000basex-combo.patch`](../../kernel/common/patches/fixes/187-realtek-rtl8211fs-1000basex-combo.patch) for proper combo-PHY detection and Clause 37 link/aneg handling.
-- **Front-panel LED:** Controlled by `nse3000-ledd` via PCA9555 (`i2c-0` `0x20` reg `2` bit `0x40`, active-low) rather than the LS1046A LP5812 `monoledd`.
+- **Front-panel LED:** Controlled by the static C daemon `nse3000-ledd` (`scripts/nse3000-ledd.c`) via PCA9555 (`i2c-0` `0x20` strict RMW: `OUT0` bit `0x40` Cloud LED + `OUT1` bit `0x02` System LED Amber/Green) rather than the LS1046A LP5812 `monoledd`.
 - **Boot:** U-Boot 2018.09.3 `booti` requires a **gunzipped** ARM64 `Image` and `mkimage`-wrapped `uInitrd`. Do not write `bootcmd` (overwritten in RAM by `board_late_init`); switch between Dual A/B slots via `mmc_active_root` (`1` = Slot A / `vyos-slot-a` or optional stock rescue, `2` = Slot B / `persistence`).

@@ -81,7 +81,7 @@ Disassembling BL33 from the FIP image (`uboot_r35.bin`, BL31 @ `0x88` size `0xb6
 
 | Bus | Devices Found | Role |
 | :--- | :--- | :--- |
-| `i2c-0` | `0x20`, `0x21` | `PCA9555` GPIO expanders (`0x20` reg 2 bit `0x40` drives Cloud LED per stock `cloud_led.sh`; `0x21` likely SFP control/LEDs) |
+| `i2c-0` | `0x20`, `0x21` | `PCA9555` GPIO expanders (`0x20` `OUT0`/reg 2 bit `0x40` = Cloud LED active-low; `OUT1`/reg 3 bit `0x02` = System LED Amber active-low (`1` = Green); **`OUT1` bit `0x10` = WAN1 SFP `TX_DISABLE` active-high, bit `0x40` = WAN2 SFP `TX_DISABLE`** — never touch non-LED bits; `0x21` likely secondary SFP/board control) |
 | `i2c-1` | `0x50`, `0x56` | **WAN2 SFP cage** (`0x50` EEPROM: `CIENA-XGI XCVR-B00CRJ`; `0x56` copper SFP internal PHY MDIO-over-I2C) |
 | `i2c-2` | (empty) | Unused / unpopulated |
 | `i2c-3` | `0x50`, `0x56` | **WAN1 SFP cage** (`0x50` EEPROM: `CIENA-XGI XCVR-B00CRJ`; `0x56` copper SFP internal PHY MDIO-over-I2C) |
@@ -274,12 +274,15 @@ All tests ran in-memory (`commit` only, never `save`) over `eth3` (WAN2 `CIENA-X
   - `caam-check` generalized to remove the LS1046A-only board gate (skips `SCFG`/`CCI-400` decode on LS1043A) and checks `dmesg` + `journalctl` + `ynl get-info` for FMan microcode so early-boot banners do not trigger false warnings.
   - `fdo-check` updated with `fsl,ls1043a` 6-port map (`0x08`–`0x0d`) and combines `dmesg` + `journalctl` so `FMan PCD caps = 0x17` is detected reliably.
 
-### Front-Panel Cloud LED Daemon (`nse3000-ledd`)
-- [`boards/ls1043a/scripts/nse3000-ledd`](../boards/ls1043a/scripts/nse3000-ledd) + [`boards/ls1043a/systemd/nse3000-ledd.service`](../boards/ls1043a/systemd/nse3000-ledd.service) control **only** active-low bit `0x40` of PCA9555 (`i2c-0`, `0x20`, reg `2`) via strict read-modify-write (`0` = ON, `1` = OFF; verified `0xf5` ↔ `0xb5`).
-  - **Startup:** 3 quick blinks (100 ms ON/OFF).
-  - **Priority 1 — Error strobe (5 Hz, checked every 5 s):** thermal zone `>= 80 °C`, any `bman-err`/`qman-err`/`fman-err` IRQ `> 0`, `/sys/module/fdo` missing, `/sys/kernel/debug/fman_pcd/0/fe_arm` `Faulted ports:` != `(none)`, or any failed systemd unit.
-  - **Priority 2 — Traffic flicker (150 ms tick):** sums sysfs `rx_bytes + tx_bytes` on `eth0`–`eth5` plus in-process `YnlFamily('/usr/share/ynl/specs/fdo.yaml', '')` `get-port-stats` every 1.5 s (60 s retry backoff if unavailable) so purely FDO hardware-offloaded flows also flicker the LED.
-  - **Clean shutdown:** `SIGTERM`/`SIGINT` restores bit `0x40` to `1` (LED OFF).
+### Front-Panel LED Daemon (`nse3000-ledd`)
+- [`boards/ls1043a/scripts/nse3000-ledd.c`](../boards/ls1043a/scripts/nse3000-ledd.c) + [`boards/ls1043a/systemd/nse3000-ledd.service`](../boards/ls1043a/systemd/nse3000-ledd.service) compile to a static `aarch64` C binary controlling **only** two active-low bits on PCA9555 (`i2c-0`, `0x20`) via strict read-modify-write (leaving SFP `TX_DISABLE` bits `OUT1` `0x10` WAN1 and `0x40` WAN2 strictly untouched):
+  - `OUT0` (reg `2`), bit `0x40`: Cloud LED (`0` = ON, `1` = OFF; baseline `0xf5` off ↔ `0xb5` on).
+  - `OUT1` (reg `3`), bit `0x02`: System LED (`0` = Amber, `1` = Green; baseline `0xaf` green ↔ `0xad` amber).
+  - **Startup:** System Green, 3 quick Cloud blinks (100 ms ON/OFF).
+  - **Priority 1 — System error (checked every 5 s):** System steady Amber, Cloud 5 Hz blink (100 ms ON/OFF) on thermal zone `>= 80 °C`, any `bman-err`/`qman-err`/`fman-err` IRQ `> 0`, `/sys/module/fdo` missing, `fe_arm` `Faulted ports:` != `(none)`, or systemd `NFailedUnits > 0` (queried directly via raw D-Bus over `/run/dbus/system_bus_socket`, zero subprocesses).
+  - **Priority 2 — Healthy + WAN (`eth2`) up:** System steady Green, Cloud steady ON.
+  - **Priority 3 — Healthy + WAN (`eth2`) down:** System steady Amber, Cloud OFF.
+  - **Clean shutdown:** `SIGTERM`/`SIGINT` restores System Green and Cloud OFF.
 - Verified cold-boot persistence: `nse3000-ledd.service` `active`, `FAILED_COUNT=0`, `dmesg -l err,crit,alert,emerg` empty, `ping -c 30 -i 0.02 192.168.200.1` `30/30` (`0%` loss, `0.244/0.327/0.507 ms`, `mdev 0.046 ms`).
 
 ---

@@ -521,8 +521,11 @@ if [ -d boards/ls1043a ]; then
   chmod +x "$CHROOT/usr/local/bin/vyos-boot-confirm-ls1043a"
   mkdir -p "$CHROOT/usr/share/nse3000"
   cp boards/ls1043a/boot/fw_env.config "$CHROOT/usr/share/nse3000/fw_env.config"
-  cp boards/ls1043a/scripts/nse3000-ledd "$CHROOT/usr/local/bin/nse3000-ledd"
-  chmod +x "$CHROOT/usr/local/bin/nse3000-ledd"
+  NSE3000_CC="${NSE3000_CC:-$([ "$(uname -m)" = "aarch64" ] && echo gcc || echo aarch64-linux-gnu-gcc)}"
+  "$NSE3000_CC" -Os -Wall -Wextra -Werror -static -s \
+    -o "$CHROOT/usr/local/bin/nse3000-ledd" \
+    boards/ls1043a/scripts/nse3000-ledd.c
+  chmod 0755 "$CHROOT/usr/local/bin/nse3000-ledd"
   cp boards/ls1043a/systemd/nse3000-ledd.service "$CHROOT/etc/systemd/system/nse3000-ledd.service"
   echo "### staged Cambium NSE 3000 scripts/units (boards/ls1043a)"
 fi

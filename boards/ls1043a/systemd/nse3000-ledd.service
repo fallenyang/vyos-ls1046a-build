@@ -1,5 +1,5 @@
 [Unit]
-Description=Cambium NSE 3000 Cloud LED daemon (traffic activity + error strobe)
+Description=Cambium NSE 3000 front-panel LED daemon (WAN status + error strobe)
 After=multi-user.target systemd-modules-load.service
 Wants=network-online.target
 # Board gate: /dev/i2c-0 + the PCA9555 @0x20 (Cloud LED) exist only on the
