@@ -499,6 +499,34 @@ cp board/systemd/vyos-boot-confirm.service "$CHROOT/etc/systemd/system/vyos-boot
 cp board/systemd/vyos-boot-confirm.timer "$CHROOT/etc/systemd/system/vyos-boot-confirm.timer"
 cp board/systemd/vyos-boot-confirm-shutdown.service "$CHROOT/etc/systemd/system/vyos-boot-confirm-shutdown.service"
 
+### Cambium NSE 3000 (boards/ls1043a) userspace: A/B OS-only slots +
+### shared mmcblk0p3 (LABEL=vyos-data) for config AND Podman storage.
+###
+### Staged unconditionally (the board directory is part of this tree) but
+### every unit is DT-gated, so on LS1046A hardware they are inert:
+###   nse3000-data-bind.service  ConditionPathExists + fsl,ls1043a gate in
+###                              /usr/local/bin/nse3000-data-bind
+###   nse3000-ledd.service       ConditionPathExists + ExecCondition
+###                              'cambium,nse3000'
+###   vyos-boot-confirm-ls1043a  dispatched by /usr/local/bin/vyos-boot-confirm
+###                              when fsl,ls1043a is in the DT compatible
+###   /usr/share/nse3000/fw_env.config  U-Boot env lives in raw eMMC
+###                              (/dev/mmcblk0 0x500000), NOT /dev/mtd2, so
+###                              nse3000-data-bind installs it at first boot.
+if [ -d boards/ls1043a ]; then
+  cp boards/ls1043a/scripts/nse3000-data-bind "$CHROOT/usr/local/bin/nse3000-data-bind"
+  chmod +x "$CHROOT/usr/local/bin/nse3000-data-bind"
+  cp boards/ls1043a/systemd/nse3000-data-bind.service "$CHROOT/etc/systemd/system/nse3000-data-bind.service"
+  cp boards/ls1043a/scripts/vyos-boot-confirm-ls1043a "$CHROOT/usr/local/bin/vyos-boot-confirm-ls1043a"
+  chmod +x "$CHROOT/usr/local/bin/vyos-boot-confirm-ls1043a"
+  mkdir -p "$CHROOT/usr/share/nse3000"
+  cp boards/ls1043a/boot/fw_env.config "$CHROOT/usr/share/nse3000/fw_env.config"
+  cp boards/ls1043a/scripts/nse3000-ledd "$CHROOT/usr/local/bin/nse3000-ledd"
+  chmod +x "$CHROOT/usr/local/bin/nse3000-ledd"
+  cp boards/ls1043a/systemd/nse3000-ledd.service "$CHROOT/etc/systemd/system/nse3000-ledd.service"
+  echo "### staged Cambium NSE 3000 scripts/units (boards/ls1043a)"
+fi
+
 ### Fan control: PID daemon (fan-pid) replaces lm-sensors fancontrol.
 ###
 ### fan-pid is a self-contained Python 3 multi-zone PID controller that
